@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Datasets (large, downloaded by the scripts)
+data/
+
+# Training outputs and downloaded weights
+runs/
+*.pt

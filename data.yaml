@@ -1,0 +1,16 @@
+# Ultralytics dataset config for D-Fire (Kaggle copy: sayedgamal99/smoke-fire-detection-yolo).
+#
+# No `path:` key on purpose: Ultralytics then treats the folder containing this
+# file (the project root) as the dataset root, so it works on any machine and
+# from any working directory. The data.yaml shipped inside the Kaggle download
+# points at /kaggle/working/... and only works on Kaggle.
+
+train: data/d-fire/data/train/images  # 14,122 images
+val: data/d-fire/data/val/images      #  3,099 images
+test: data/d-fire/data/test/images    #  4,306 images
+
+# Class ids as used in the label files. Verified against the box counts in the
+# official D-Fire README: id 0 has 11,865 boxes (smoke), id 1 has 14,692 (fire).
+names:
+  0: smoke
+  1: fire
