@@ -7,7 +7,15 @@ What it sends:
     a new alarm      the text first, because it is small and gets through a weak
                      connection, then the photo. A photo never holds up a text
     a long alarm     an update every minute, then an all-clear
+    smoke, then fire a message at once, also to people who acknowledged the smoke
     device trouble   camera lost, detector stopped or Pi overheating, and when it's over
+
+Buttons under an alarm:
+    Acknowledge      stops the updates, but only for the person who tapped it
+    False alarm,     the same, and saves the answer in labels.jsonl, for judging
+    Real fire        and retraining the model. The last answer counts
+
+Everyone sees who answered. Taps from people who aren't in secrets.toml are ignored.
 
 Every message goes into a queue on disk (notifier.sqlite3 in the data folder)
 before it is sent, and is marked as sent only once Telegram confirms it. So
@@ -22,13 +30,15 @@ import argparse
 import logging
 import sqlite3
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import datetime
+from queue import Empty
 
 from fire_hazard_cnn.contract import ContractError, DetectorState, SharedFiles
 from fire_hazard_cnn.message_queue import Queue
 from fire_hazard_cnn.settings import FAKE_DATA_DIR, FAKE_LIVE_DIR, SettingsError, load_secrets, load_settings
-from fire_hazard_cnn.telegram import BadToken, Refused, Telegram, TelegramError, Unreachable
+from fire_hazard_cnn.tap_listener import TapListener
+from fire_hazard_cnn.telegram import BadToken, Buttons, Refused, Tap, Telegram, TelegramError, Unreachable
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +57,9 @@ TROUBLE_AFTER_S = 10.0  # camera or heat trouble shorter than this isn't worth a
 FINE_AFTER_S = 10.0  # and it must be over for this long before we say so
 HOT_C = 80.0  # the Pi slows itself down from here
 COOL_C = 75.0
+
+ACKNOWLEDGE = "ack"
+LABEL_WORDS = {"false_alarm": "False alarm", "real_fire": "Real fire"}
 
 
 # --------------------------------------------------------------------------- the words
@@ -134,6 +147,8 @@ class Notifier:
             for topic, wait in (("detector", 0.0), ("camera", TROUBLE_AFTER_S), ("heat", TROUBLE_AFTER_S))
         }
 
+        self._fire_told = self._alarm is not None and self._was_fire_told(self._alarm.alarm_id)
+
     def step(self) -> None:
         """Run this once a second."""
         # The state is read before the alarms: the detector writes them the other
@@ -177,10 +192,17 @@ class Notifier:
             self._no_alarm_since = None
             if self._alarm is None or self._alarm.alarm_id != state.alarm_id:
                 self._start_following(state)
+            elif "fire" in state.kinds and not self._fire_told:
+                # Whoever acknowledged some smoke doesn't know about this yet.
+                self._queue.forget_acknowledged(state.alarm_id)
+                self._add_notice("now fire", "🔥 FIRE detected as well. This alarm started with smoke.",
+                                 ends=True)  # told once, so there is nothing to remember
+                self._fire_told = True
             elif state.camera_ok and now >= self._next_update_at:
                 self._next_update_at = max(self._next_update_at, now - UPDATE_EVERY_S) + UPDATE_EVERY_S
                 self._add_notice("alarm", f"{'🔥' if 'fire' in state.kinds else '💨'} Still seeing "
-                                          f"{' and '.join(state.kinds)} after {self._lasted('alarm')}", ends=False)
+                                          f"{' and '.join(state.kinds)} after {self._lasted('alarm')}", ends=False,
+                                 skip=self._queue.acknowledged(state.alarm_id))
             return
 
         # Only a working detector with a working camera can say that it's over.
@@ -197,7 +219,8 @@ class Notifier:
 
     def _start_following(self, state: DetectorState) -> None:
         alarm_id = state.alarm_id
-        if alarm_id not in self._queued:
+        file_is_missing = alarm_id not in self._queued
+        if file_is_missing:
             log.error("the detector reports alarm %s, but its file isn't there", alarm_id)
             self._queue.add_alarm(alarm_id, self._chat_ids, f"⚠️ {' and '.join(state.kinds).upper()} detected, "
                                   "but the details couldn't be saved. Check the camera.",
@@ -206,6 +229,64 @@ class Notifier:
         self._queue.start("alarm", self._clock(), alarm_id)
         self._alarm = self._queue.ongoing("alarm")
         self._next_update_at = self._monotonic() + UPDATE_EVERY_S
+        self._fire_told = "fire" in state.kinds if file_is_missing else self._was_fire_told(alarm_id)
+
+    def _was_fire_told(self, alarm_id: str) -> bool:
+        """Whether people know that this alarm is about fire, not only smoke."""
+        if self._queue.has_notice("now fire", alarm_id):
+            return True
+        try:
+            return self._shared.read_alarm(alarm_id).kind == "fire"
+        except (OSError, ContractError):
+            return False
+
+    # answers ---------------------------------------------------------------
+
+    def handle_tap(self, tap: Tap) -> None:
+        if tap.user_id not in self._chat_ids:
+            log.warning("ignored a tap from user %d, who isn't in allowed_user_ids", tap.user_id)
+            return
+        action, _, alarm_id = tap.data.partition(":")
+        if alarm_id not in self._queued or action not in (ACKNOWLEDGE, *LABEL_WORDS):
+            self._answer(tap, "I don't know this alarm any more")
+            return
+
+        note = "Acknowledged. You won't get more updates about this alarm."
+        if action in LABEL_WORDS:
+            before = self._shared.read_labels().get(alarm_id)
+            if before is None or before.label != action:
+                try:
+                    self._shared.add_label(alarm_id, action, tap.name)
+                except OSError:
+                    log.exception("couldn't save the answer for alarm %s", alarm_id)
+                    self._answer(tap, "Couldn't save your answer. Please tap again.")
+                    return
+            note = f"Saved: {LABEL_WORDS[action].lower()}. You won't get more updates about this alarm."
+        self._queue.acknowledge(alarm_id, tap.user_id, tap.name, self._clock())
+        if self._alarm is not None and self._alarm.alarm_id == alarm_id:
+            self._queue.drop_unsent_notice("alarm", tap.user_id)  # an update. An all-clear only comes after the alarm
+        log.info("alarm %s: %s, by %s", alarm_id, action, tap.name)
+        self._answer(tap, note)
+
+    def _answer(self, tap: Tap, note: str) -> None:
+        try:
+            self._telegram.answer_tap(tap.id, note)
+        except BadToken:
+            raise
+        except TelegramError as e:  # only the note is lost, such as for a tap from an hour ago
+            log.info("couldn't show a note to %s: %s", tap.name, e)
+
+    def _with_answers(self, alarm_id: str, text: str, chat_id: int) -> tuple[str, Buttons]:
+        """An alarm's message with everyone's answers, and the buttons that still make sense for this person."""
+        acknowledged = self._queue.acknowledged(alarm_id)
+        label = self._shared.read_labels().get(alarm_id)
+        lines = [f"👁 Seen by {name} at {datetime.fromtimestamp(at):%H:%M}" for name, at in acknowledged.values()]
+        if label:
+            lines.append(f"🏷 {LABEL_WORDS[label.label]}, says {label.by}")
+        rows = [] if chat_id in acknowledged else [_acknowledge_row(alarm_id)]
+        rows.append([("✓ " * (label is not None and label.label == name) + words, f"{name}:{alarm_id}")
+                     for name, words in LABEL_WORDS.items()])
+        return "\n\n".join([text, "\n".join(lines)] if lines else [text]), rows
 
     # devices ---------------------------------------------------------------
 
@@ -244,10 +325,11 @@ class Notifier:
                 self._add_notice("heat", f"👍 The Pi has cooled down to {state.cpu_temp_c:.0f} °C",
                                  ends=True, silent=True)
 
-    def _add_notice(self, topic: str, text: str, *, ends: bool, silent: bool = False) -> None:
-        alarm_id = self._alarm.alarm_id if topic == "alarm" and self._alarm else None
-        self._queue.add_notice(topic, self._chat_ids, text, self._clock(),
-                               ends=ends, alarm_id=alarm_id, silent=silent)
+    def _add_notice(self, topic: str, text: str, *, ends: bool, silent: bool = False,
+                    skip: Collection[int] = ()) -> None:
+        alarm_id = self._alarm.alarm_id if topic in ("alarm", "now fire") and self._alarm else None
+        chat_ids = [chat_id for chat_id in self._chat_ids if chat_id not in skip]
+        self._queue.add_notice(topic, chat_ids, text, self._clock(), ends=ends, alarm_id=alarm_id, silent=silent)
         log.info("%s: %s", topic, text.splitlines()[0])
 
     def _lasted(self, topic: str) -> str:
@@ -265,9 +347,14 @@ class Notifier:
             waiting = None if self._must_wait(chat_id) else self._queue.next_text(chat_id)
             if waiting is None:
                 continue
-            text = self._label + late_note(waiting.about_time, self._clock()) + waiting.text
+            text, buttons = waiting.text, []
+            if waiting.part == "text":
+                text, buttons = self._with_answers(waiting.alarm_id, text, chat_id)
+            elif self._alarm is not None and waiting.alarm_id == self._alarm.alarm_id:
+                buttons = [_acknowledge_row(waiting.alarm_id)]  # an update, so you can stop them right there
+            text = self._label + late_note(waiting.about_time, self._clock()) + text
             try:
-                message_id = self._telegram.send_text(chat_id, text, waiting.reply_to, waiting.silent)
+                message_id = self._telegram.send_text(chat_id, text, waiting.reply_to, waiting.silent, buttons)
             except Unreachable as e:
                 wait = _wait(OFFLINE_WAITS_S, self._failures)
                 self._failures += 1
@@ -288,8 +375,34 @@ class Notifier:
         for chat_id in self._chat_ids:
             if self._monotonic() < self._photos_wait_until:
                 return
-            if chat_id not in sent_text and not self._must_wait(chat_id):
+            if chat_id in sent_text or self._must_wait(chat_id):
+                continue
+            # Someone who just tapped a button is looking at it, so that goes first.
+            if not self._edit_alarm(chat_id):
                 self._send_photo(chat_id)
+
+    def _edit_alarm(self, chat_id: int) -> bool:
+        """Show the latest answers in an alarm that was already sent. False if there is nothing to do."""
+        waiting = self._queue.next_edit(chat_id)
+        if waiting is None:
+            return False
+        row_id, alarm_id, text, message_id = waiting
+        text, buttons = self._with_answers(alarm_id, text, chat_id)
+        try:
+            self._telegram.edit_text(chat_id, message_id, self._label + text, buttons)
+        except Unreachable as e:
+            self._make_photos_wait("update a message", e)
+            return True
+        except Refused as e:
+            if e.retry_after_s is not None:
+                self._make_wait(chat_id, e.retry_after_s, e)
+                return True
+            # Deleted by the user, or it already looks like this.
+            log.info("didn't update a message to user %d: %s", chat_id, e)
+        else:
+            self._photo_failures = 0
+        self._queue.mark_sent(row_id, message_id)
+        return True
 
     def _send_photo(self, chat_id: int) -> None:
         waiting = self._queue.next_photo(chat_id)
@@ -300,11 +413,7 @@ class Notifier:
             jpeg = self._shared.snapshot_path(alarm_id).read_bytes()
             message_id = self._telegram.send_photo(chat_id, jpeg, reply_to)
         except Unreachable as e:
-            # Only the photos wait. A new alarm's text is small and may still get through.
-            wait = _wait(PHOTO_WAITS_S, self._photo_failures)
-            self._photo_failures += 1
-            self._photos_wait_until = self._monotonic() + wait
-            log.warning("couldn't send a photo (%s). Trying again in %d s", e, wait)
+            self._make_photos_wait("send a photo", e)
         except Refused as e:
             if e.retry_after_s is not None:
                 self._make_wait(chat_id, e.retry_after_s, e)
@@ -320,6 +429,13 @@ class Notifier:
             self._queue.mark_sent(row_id, message_id)
             log.info("sent a photo to user %d", chat_id)
 
+    def _make_photos_wait(self, what: str, why: Unreachable) -> None:
+        # Only photos and edits wait. A new alarm's text is small and may still get through.
+        wait = _wait(PHOTO_WAITS_S, self._photo_failures)
+        self._photo_failures += 1
+        self._photos_wait_until = self._monotonic() + wait
+        log.warning("couldn't %s (%s). Trying again in %d s", what, why, wait)
+
     def _must_wait(self, chat_id: int) -> bool:
         return self._monotonic() < self._chat_waits_until.get(chat_id, float("-inf"))
 
@@ -328,11 +444,31 @@ class Notifier:
         log.error("Telegram refused a message to user %d: %s. Trying again in %d s", chat_id, why, seconds)
 
 
+def _acknowledge_row(alarm_id: str) -> list[tuple[str, str]]:
+    return [("✋ Acknowledge", f"{ACKNOWLEDGE}:{alarm_id}")]
+
+
 def _wait(waits: Sequence[float], failures: int) -> float:
     return waits[min(failures, len(waits) - 1)]
 
 
 # --------------------------------------------------------------------------- command line
+
+def run(notifier: Notifier, listener: TapListener) -> None:
+    """Do a step every second, and act on taps as soon as they come in."""
+    while True:
+        notifier.step()
+        next_step_at = time.monotonic() + TICK_S
+        while (left := next_step_at - time.monotonic()) > 0:
+            try:
+                tap = listener.taps.get(timeout=left)
+            except Empty:
+                break
+            if isinstance(tap, BadToken):
+                raise tap
+            notifier.handle_tap(tap)
+            listener.taps.task_done()
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Send alarms to Telegram.")
@@ -363,9 +499,9 @@ def main() -> None:
             raise
         except TelegramError as e:
             log.warning("can't reach Telegram yet (%s). Alarms wait in the queue until it works", e)
-        while True:
-            notifier.step()
-            time.sleep(TICK_S)
+        listener = TapListener(Telegram(secrets.bot_token))  # its own connection, as it has its own thread
+        listener.start()
+        run(notifier, listener)
     except BadToken as e:
         raise SystemExit(f"Telegram doesn't accept the bot token ({e}). Put the current one from @BotFather "
                          "in secrets.toml. Unsent alarms stay in the queue.") from None

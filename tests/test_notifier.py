@@ -21,7 +21,8 @@ from fire_hazard_cnn.contract import Alarm, DetectorState, SharedFiles
 from fire_hazard_cnn.fake_detector import CASES, FakeDetector
 from fire_hazard_cnn.message_queue import Queue
 from fire_hazard_cnn.notifier import Notifier, duration
-from fire_hazard_cnn.telegram import BadToken, Refused, Telegram, Unreachable
+from fire_hazard_cnn.tap_listener import TapListener
+from fire_hazard_cnn.telegram import BadToken, Refused, Tap, Telegram, Unreachable
 
 TOKEN = "123456789:" + "FAKE-token_for_tests" * 2
 ANN, BOB = 111, 222
@@ -35,6 +36,11 @@ class StandIn:
         self.photos = []    # (chat_id, jpeg, fields) of each photo it accepted
         self.fields = []    # everything sent along with each text
         self.order = []     # "text" and "photo", as they arrived
+        self.edits = []     # everything sent along with each edited message
+        self.notes = []     # what was shown to people who tapped
+        self.updates = []   # taps that Telegram still holds
+        self.answer_edit = lambda body: (200, {"ok": True, "result": True})
+        self.answer_updates = self.give_updates
         self.answer = self.accept
         self.answer_photo = self.accept_photo
         self.server = None
@@ -49,6 +55,19 @@ class StandIn:
         self.photos.append((chat_id, jpeg, fields))
         self.order.append("photo")
         return 200, {"ok": True, "result": {"message_id": 1000 + len(self.photos)}}
+
+    def tap(self, user_id, data, name="Ann"):
+        self.updates.append({"update_id": 500 + len(self.updates), "callback_query": {
+            "id": f"tap-{len(self.updates)}", "from": {"id": user_id, "first_name": name}, "data": data}})
+
+    def give_updates(self, body):
+        """Like Telegram: forgets what came before the offset, and waits a little when there is nothing."""
+        assert body["allowed_updates"] == ["callback_query"]
+        self.confirmed = body.get("offset", 0)
+        waiting = [u for u in self.updates if u["update_id"] >= self.confirmed]
+        if not waiting:
+            time.sleep(0.05)
+        return 200, {"ok": True, "result": waiting}
 
     def start(self):
         stand_in = self
@@ -65,6 +84,15 @@ class StandIn:
                     jpeg = fields.pop("photo")
                     fields = {key: json.loads(value) for key, value in fields.items()}
                     status, answer = stand_in.answer_photo(fields.pop("chat_id"), jpeg, fields)
+                elif self.path.endswith("/editMessageText"):
+                    status, answer = stand_in.answer_edit(json.loads(body))
+                    if answer["ok"]:
+                        stand_in.edits.append(json.loads(body))
+                elif self.path.endswith("/answerCallbackQuery"):
+                    stand_in.notes.append(json.loads(body)["text"])
+                    status, answer = 200, {"ok": True, "result": True}
+                elif self.path.endswith("/getUpdates"):
+                    status, answer = stand_in.answer_updates(json.loads(body))
                 else:
                     body = json.loads(body)
                     before = len(stand_in.received)
@@ -153,6 +181,10 @@ class World:
         self.alarm(kinds[0], photo)
         self.state = replace(self.state, alarm_id=f"alarm-{self.count:03}", kinds=kinds,
                              alarm_started_at=self.clock())
+
+    def tap(self, action, user_id=ANN, name="Ann", alarm_id=None):
+        self.notifier.handle_tap(Tap(id="tap", user_id=user_id, name=name,
+                                     data=f"{action}:{alarm_id or f'alarm-{self.count:03}'}"))
 
     def fire_ends(self):
         self.state = replace(self.state, alarm_id=None, kinds=(), alarm_started_at=None)
@@ -271,7 +303,7 @@ def test_retries_slow_down_but_stay_within_ten_seconds(world, server):
 
 
 def test_no_answer_means_send_again(world, server, monkeypatch):
-    monkeypatch.setattr(telegram_module, "TIMEOUT_S", 0.2)
+    monkeypatch.setattr(telegram_module, "TIMEOUT_S", (0.2, 0.2))
 
     def accept_but_answer_too_late(chat_id, text):
         answer = server.accept(chat_id, text)
@@ -616,6 +648,298 @@ def test_old_state_from_a_dead_detector_starts_nothing(world, server):
     assert server.received == []
 
 
+def test_fire_after_smoke_is_told_at_once_and_only_once(world, server):
+    world.fire("smoke")
+    world.run(20)
+    for kinds in (("fire", "smoke"), ("smoke",), ("fire", "smoke")):
+        world.state = replace(world.state, kinds=kinds)
+        world.run(2)
+        assert firsts(server) == ["💨 SMOKE detected", "🔥 FIRE detected as well. This alarm started with smoke."]
+    assert server.fields[1]["disable_notification"] is False
+    world.stop()
+    world.start()
+    world.run(5)
+    assert len(server.received) == 2
+
+
+def test_smoke_after_fire_is_not_a_message_of_its_own(world, server):
+    world.fire("fire")
+    world.run(10)
+    world.state = replace(world.state, kinds=("fire", "smoke"))
+    world.run(10)
+    assert len(server.received) == 1
+
+
+# buttons ---------------------------------------------------------------------
+
+def buttons(body):
+    """{what it says: what comes back when it is tapped}"""
+    return {b["text"]: b["callback_data"] for row in body.get("reply_markup", {}).get("inline_keyboard", [])
+            for b in row}
+
+
+def test_alarm_has_three_buttons_and_updates_have_one(world, server):
+    world.fire("fire")
+    world.run(70)
+    world.fire_ends()
+    world.run(10)
+    alarm, update, clear = server.fields
+    assert buttons(alarm) == {"✋ Acknowledge": "ack:alarm-001", "False alarm": "false_alarm:alarm-001",
+                              "Real fire": "real_fire:alarm-001"}
+    assert buttons(update) == {"✋ Acknowledge": "ack:alarm-001"}
+    assert buttons(clear) == {}
+
+
+def test_button_data_fits_in_telegrams_limit():
+    assert max(len(f"{action}:".encode()) for action in ("ack", "false_alarm", "real_fire")) + 40 <= 64
+
+
+@pytest.mark.parametrize("action", ["ack", "false_alarm", "real_fire"])
+def test_any_answer_stops_the_updates_but_not_the_all_clear(world, server, action):
+    world.fire("fire")
+    world.run(70)
+    world.tap(action)
+    world.run(300)
+    assert len(server.received) == 2
+    world.fire_ends()
+    world.run(10)
+    assert "All clear" in server.texts()[-1]
+    assert "won't get more updates" in server.notes[0]
+
+
+def test_acknowledging_only_stops_your_own_updates(world, server):
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    world.fire("fire")
+    world.run(10)
+    world.tap("ack")
+    world.run(120)
+    assert (len(server.texts(ANN)), len(server.texts(BOB))) == (1, 3)
+
+    edits = {body["chat_id"]: body for body in server.edits}
+    assert len(server.edits) == 2
+    for body in edits.values():  # Bob sees that Ann knows
+        assert body["text"].startswith("🔥 FIRE detected") and "👁 Seen by Ann at " in body["text"]
+    assert "✋ Acknowledge" not in buttons(edits[ANN])
+    assert "✋ Acknowledge" in buttons(edits[BOB])
+    assert "False alarm" in buttons(edits[ANN])
+
+
+def test_update_still_waiting_when_you_acknowledge_is_dropped(world, server):
+    world.fire("fire")
+    world.run(55)
+    server.stop()
+    world.run(10)  # an update is waiting now
+    world.tap("ack")
+    server.start()
+    world.run(30)
+    assert len(server.received) == 1
+
+
+def test_acknowledged_smoke_does_not_hide_the_fire(world, server):
+    world.fire("smoke")
+    world.run(10)
+    world.tap("ack")
+    world.run(100)
+    assert len(server.received) == 1
+
+    world.state = replace(world.state, kinds=("fire", "smoke"))
+    world.run(1)
+    assert "FIRE detected as well" in server.texts()[-1]
+    world.run(70)
+    assert "Still seeing fire and smoke" in server.texts()[-1]
+    assert "✋ Acknowledge" in buttons(server.edits[-1])  # it can be tapped again
+    world.tap("ack")
+    count = len(server.received)
+    world.run(200)
+    assert len(server.received) == count
+
+
+def test_acknowledged_stays_so_after_a_restart(world, server):
+    world.fire("fire")
+    world.run(10)
+    world.tap("ack")
+    world.stop()
+    world.start()
+    world.run(200)
+    assert len(server.received) == 1
+    assert len(server.edits) == 1
+
+
+def test_labels_are_saved_with_the_alarm_and_can_be_changed(world, server):
+    world.alarm(photo=JPEG)
+    world.run(5)
+    world.tap("real_fire")
+    world.run(2)
+    world.tap("false_alarm", name="Ann B")
+    world.run(2)
+
+    label = world.shared.read_labels()["alarm-001"]
+    assert (label.label, label.by) == ("false_alarm", "Ann B")
+    assert world.shared.snapshot_path("alarm-001").exists()
+    assert "🏷 Real fire, says Ann" in server.edits[0]["text"]
+    assert "🏷 False alarm, says Ann B" in server.edits[1]["text"]
+    assert list(buttons(server.edits[1])) == ["✓ False alarm", "Real fire"]
+
+
+def test_tapping_twice_changes_nothing(world, server):
+    world.alarm()
+    world.run(3)
+    for _ in range(3):
+        world.tap("false_alarm")
+    world.run(5)
+    assert len(world.shared.labels_path.read_text().splitlines()) == 1
+    assert len(server.edits) == 1
+    assert len(server.notes) == 3
+
+
+@pytest.mark.parametrize("action", ["ack", "false_alarm", "real_fire"])
+def test_taps_from_other_accounts_are_ignored(world, server, caplog, action):
+    world.fire("fire")
+    world.run(10)
+    world.tap(action, user_id=999, name="Eve")
+    world.run(60)
+    assert "Still seeing" in server.texts()[-1]
+    assert (server.notes, server.edits, world.shared.read_labels()) == ([], [], {})
+    assert "ignored a tap from user 999" in caplog.text
+
+
+@pytest.mark.parametrize("data", ["ack:alarm-999", "open_water:alarm-001", "false_alarm:../../x", "ack", "", ":::"])
+def test_unknown_buttons_do_nothing(world, server, data):
+    world.alarm()
+    world.run(3)
+    world.notifier.handle_tap(Tap(id="tap", user_id=ANN, name="Ann", data=data))
+    world.run(3)
+    assert server.notes == ["I don't know this alarm any more"]
+    assert (server.edits, world.shared.read_labels()) == ([], {})
+
+
+def test_answer_that_can_not_be_saved_says_so(world, server, monkeypatch):
+    def full(*args):
+        raise OSError("No space left on device")
+
+    world.alarm()
+    world.run(3)
+    monkeypatch.setattr(world.shared, "add_label", full)
+    world.tap("false_alarm")
+    world.run(3)
+    assert "Couldn't save" in server.notes[0]
+    assert server.edits == []
+
+
+def test_edits_are_retried_and_do_not_hold_up_alarms(world, server):
+    world.alarm()
+    world.run(3)
+    accept = server.answer_edit
+    server.answer_edit = lambda body: refuse(502, "Bad Gateway")
+    world.tap("ack")
+    world.run(10)
+    world.alarm()
+    world.run(1)
+    assert len(server.received) == 2
+    server.answer_edit = accept
+    world.run(61)
+    assert len(server.edits) == 1
+
+
+def test_message_that_was_deleted_is_not_edited_forever(world, server):
+    tries = []
+    server.answer_edit = lambda body: (tries.append(1), refuse(400, "message to edit not found"))[1]
+    world.alarm(photo=JPEG)
+    world.run(1)
+    world.tap("ack")
+    world.run(60)
+    assert len(tries) == 1
+    assert len(server.photos) == 1
+
+
+def test_answer_while_bob_is_unreachable_is_in_his_first_message(world, server):
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    server.answer = lambda chat, text: refuse(403, "Forbidden") if chat == BOB else server.accept(chat, text)
+    world.alarm()
+    world.run(3)
+    world.tap("false_alarm")
+    server.answer = server.accept
+    world.run(70)
+    assert "🏷 False alarm, says Ann" in server.texts(BOB)[0]
+    assert [body["chat_id"] for body in server.edits] == [ANN]
+
+
+# receiving taps --------------------------------------------------------------
+
+@pytest.fixture
+def listener(server):
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        time.sleep(0.02)
+
+    listener = TapListener(Telegram(TOKEN, server.url), sleep=sleep)
+    listener.waits = waits
+    yield listener
+    server.answer_updates = lambda body: refuse(401, "the test is over")  # ends the thread
+    while listener.taps.unfinished_tasks:
+        listener.taps.task_done()
+    listener.join(5)
+
+
+def test_taps_come_in_and_are_confirmed_only_after_they_are_handled(server, listener):
+    server.updates.append({"update_id": 499, "message": {"text": "hello bot"}})  # not a tap, so skipped
+    server.updates[0]["update_id"] = 400
+    server.tap(ANN, "ack:alarm-001", name="Ann\n  Smith" + "x" * 100)
+    listener.start()
+    tap = listener.taps.get(timeout=5)
+    assert (tap.user_id, tap.data) == (ANN, "ack:alarm-001")
+    assert tap.name.startswith("Ann Smithx") and len(tap.name) == 40
+
+    time.sleep(0.2)
+    assert server.confirmed == 0  # if we crashed now, Telegram would send it again
+    listener.taps.task_done()
+    wait_until(lambda: server.confirmed == 502)
+    server.tap(ANN, "ack:alarm-002")
+    server.updates[-1]["update_id"] = 502
+    assert listener.taps.get(timeout=5).data == "ack:alarm-002"
+
+
+def test_a_long_quiet_wait_is_not_an_error(server, listener, monkeypatch):
+    monkeypatch.setattr(telegram_module, "TIMEOUT_S", (0.2, 0.2))
+
+    def hold(body):
+        time.sleep(0.5)
+        return server.give_updates(body)
+
+    server.answer_updates = hold
+    server.tap(ANN, "ack:alarm-001")
+    listener.start()
+    listener.taps.get(timeout=5)
+    assert listener.waits == []
+
+
+@pytest.mark.parametrize("trouble, wait", [
+    (lambda body: refuse(502, "Bad Gateway"), 5),
+    (lambda body: refuse(409, "Conflict: terminated by other getUpdates request"), 30),
+    (lambda body: (200, {"ok": True, "result": [{"surprise": 1}]}), 30),
+])
+def test_listener_keeps_trying(server, listener, caplog, trouble, wait):
+    server.answer_updates = trouble
+    listener.start()
+    wait_until(lambda: len(listener.waits) >= 2)
+    assert set(listener.waits) == {wait}
+    server.answer_updates = server.give_updates
+    server.tap(ANN, "ack:alarm-001")
+    assert listener.taps.get(timeout=5).user_id == ANN
+    assert ("another notifier" in caplog.text) == (wait == 30 and "Conflict" in caplog.text)
+
+
+def test_listener_passes_on_a_bad_token(server, listener):
+    server.answer_updates = lambda body: refuse(401, "Unauthorized")
+    listener.start()
+    assert isinstance(listener.taps.get(timeout=5), BadToken)
+    listener.taps.task_done()
+
+
 # device trouble --------------------------------------------------------------
 
 LOST = {"camera_ok": False}
@@ -725,7 +1049,7 @@ def test_trouble_that_ends_while_the_notifier_is_down_is_closed(world, server):
 CLEAR = "✅ All clear: the camera no longer sees fire or smoke. The alarm lasted"
 FAKE_CASES = {
     "alarm": ["🔥 FIRE detected", f"{CLEAR} less than a minute."],
-    "long-fire": ["💨 SMOKE detected", *["🔥 Still seeing fire and smoke"] * 2, f"{CLEAR} 2 min."],
+    "long-fire": ["💨 SMOKE detected", "🔥 FIRE detected as well. This alarm started with smoke.", *["🔥 Still seeing fire and smoke"] * 2, f"{CLEAR} 2 min."],
     "camera-lost": ["📷 Camera lost. You won't be warned of a fire until it is back.", "👍 The camera is back"],
     "hot": ["🌡 The Pi is too hot: 84 °C. It may slow down or stop. Check its fan, and that air can reach it.",
             "👍 The Pi has cooled down to 55 °C"],
@@ -768,25 +1092,31 @@ def test_duration(seconds, words):
 
 # the queue -------------------------------------------------------------------
 
-@pytest.mark.parametrize("with_photos", [False, True])
-def test_queue_from_earlier_versions_is_upgraded(world, server, tmp_path, with_photos):
+OLD_COLUMNS = "id INTEGER PRIMARY KEY, alarm_id TEXT, chat_id INTEGER, text TEXT, about_time REAL, " \
+              "refusals INTEGER NOT NULL DEFAULT 0, message_id INTEGER"
+OLD_VERSIONS = {
+    "texts only": OLD_COLUMNS,
+    "with photos": f"{OLD_COLUMNS}, part TEXT NOT NULL DEFAULT 'text', gave_up INTEGER NOT NULL DEFAULT 0",
+    "with notices": f"{OLD_COLUMNS}, part TEXT NOT NULL DEFAULT 'text', gave_up INTEGER NOT NULL DEFAULT 0, "
+                    "topic TEXT, silent INTEGER NOT NULL DEFAULT 0",
+}
+
+
+@pytest.mark.parametrize("version", OLD_VERSIONS)
+def test_queue_from_earlier_versions_is_upgraded(world, server, tmp_path, version):
     """Alarms already sent stay sent, and unsent ones still arrive."""
     world.stop()
     path = tmp_path / "data" / "notifier.sqlite3"
     path.unlink()
     old = sqlite3.connect(path)
-    part = ("part TEXT NOT NULL,", "gave_up INTEGER NOT NULL DEFAULT 0,") if with_photos else ("", "")
-    old.execute(f"""CREATE TABLE messages (id INTEGER PRIMARY KEY, alarm_id TEXT NOT NULL, chat_id INTEGER NOT NULL,
-                    {part[0]} text TEXT, about_time REAL, refusals INTEGER NOT NULL DEFAULT 0, {part[1]}
-                    message_id INTEGER)""")
+    old.execute(f"CREATE TABLE messages ({OLD_VERSIONS[version]})")
+    if version == "with notices":
+        old.execute("CREATE TABLE ongoing (topic TEXT PRIMARY KEY, since REAL NOT NULL, alarm_id TEXT)")
     row = "INSERT INTO messages (id, alarm_id, chat_id, text, refusals, message_id"
-    if with_photos:
-        old.execute(f"{row}, part) VALUES (1, 'alarm-001', 111, 'sent before', 0, 55, 'text')")
+    old.execute(f"{row}) VALUES (1, 'alarm-001', 111, 'sent before', 0, 55)")
+    old.execute(f"{row}) VALUES (3, 'alarm-002', 111, 'still waiting', 1, NULL)")
+    if version != "texts only":
         old.execute(f"{row}, part) VALUES (2, 'alarm-001', 111, NULL, 0, 56, 'photo')")
-        old.execute(f"{row}, part) VALUES (3, 'alarm-002', 111, 'still waiting', 1, NULL, 'text')")
-    else:
-        old.execute(f"{row}) VALUES (1, 'alarm-001', 111, 'sent before', 0, 55)")
-        old.execute(f"{row}) VALUES (3, 'alarm-002', 111, 'still waiting', 1, NULL)")
     old.commit()
     old.close()
     world.alarm(photo=JPEG)
@@ -798,6 +1128,12 @@ def test_queue_from_earlier_versions_is_upgraded(world, server, tmp_path, with_p
         world.stop()
     assert server.texts() == ["still waiting"]
     assert server.photos == []
+
+    world.start()
+    world.tap("ack", alarm_id="alarm-001")
+    world.run(5)
+    [edit] = server.edits
+    assert edit["message_id"] == 55 and "Seen by Ann" in edit["text"]
 
 
 def test_unreadable_alarm_is_still_reported(world, server):
@@ -914,6 +1250,23 @@ def test_the_real_program_survives_being_killed_while_offline(tmp_path, server):
 
     assert sorted(cameras(server.texts())) == ["camera 1", "camera 2"]
     assert TOKEN[:20] not in log_path.read_text()
+
+
+def test_the_real_program_acts_on_a_tap(tmp_path, server):
+    shared = SharedFiles(tmp_path / "data", tmp_path / "live")
+    shared.write_alarm(Alarm(id="alarm-1", camera="camera 1", kind="fire", confidence=0.9, started_at=time.time()))
+    program = subprocess.Popen([sys.executable, "-c", PROGRAM.format(token=TOKEN, url=server.url,
+                                                                     data=str(tmp_path / "data"))])
+    try:
+        wait_until(server.texts)
+        server.tap(ANN, buttons(server.fields[-1])["False alarm"])
+        wait_until(lambda: server.edits)
+        assert shared.read_labels()["alarm-1"].label == "false_alarm"
+        assert server.notes == ["Saved: false alarm. You won't get more updates about this alarm."]
+        server.answer_updates = lambda body: refuse(401, "Unauthorized")
+        assert program.wait(10) == 1  # a token that is revoked later is noticed too
+    finally:
+        program.kill()
 
 
 def test_the_real_program_explains_a_bad_token(tmp_path, server):

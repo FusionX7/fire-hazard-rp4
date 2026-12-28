@@ -26,6 +26,9 @@ class Waiting:
     about_time: float | None
     silent: bool
     reply_to: int | None
+    part: str
+    topic: str | None
+    alarm_id: str | None
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,18 @@ class Queue:
 
     def _create_tables(self) -> None:
         old_columns = [row[1] for row in self._db.execute("PRAGMA table_info(messages)")]
+        self._db.execute("""
+            CREATE TABLE IF NOT EXISTS acknowledged (
+                alarm_id TEXT NOT NULL,
+                chat_id  INTEGER NOT NULL,
+                name     TEXT NOT NULL,
+                at       REAL NOT NULL,
+                PRIMARY KEY (alarm_id, chat_id)
+            )""")
+        if "stale" in old_columns:
+            return
         if "topic" in old_columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
             return
         if old_columns:  # made by an earlier version
             self._db.execute("ALTER TABLE messages RENAME TO old_messages")
@@ -71,6 +85,7 @@ class Queue:
                 silent     INTEGER NOT NULL DEFAULT 0,
                 refusals   INTEGER NOT NULL DEFAULT 0,
                 gave_up    INTEGER NOT NULL DEFAULT 0,  -- 1 for a photo that can't be sent
+                stale      INTEGER NOT NULL DEFAULT 0,  -- 1 for an alarm whose message must be updated
                 message_id INTEGER                      -- Telegram's number. Empty until sent
             )""")
         self._db.execute("CREATE UNIQUE INDEX one_each ON messages (alarm_id, chat_id, part) WHERE part != 'notice'")
@@ -127,6 +142,35 @@ class Queue:
         row = self._db.execute("SELECT since, alarm_id FROM ongoing WHERE topic = ?", (topic,)).fetchone()
         return Ongoing(*row) if row else None
 
+    def has_notice(self, topic: str, alarm_id: str) -> bool:
+        return self._db.execute("SELECT 1 FROM messages WHERE part = 'notice' AND topic = ? AND alarm_id = ?",
+                                (topic, alarm_id)).fetchone() is not None
+
+    # answers to an alarm ---------------------------------------------------
+
+    def acknowledge(self, alarm_id: str, chat_id: int, name: str, at: float) -> None:
+        with self._db:
+            self._db.execute("INSERT OR IGNORE INTO acknowledged VALUES (?, ?, ?, ?)", (alarm_id, chat_id, name, at))
+            self._mark_stale(alarm_id)
+
+    def acknowledged(self, alarm_id: str) -> dict[int, tuple[str, float]]:
+        """Who acknowledged it, and when."""
+        rows = self._db.execute("SELECT chat_id, name, at FROM acknowledged WHERE alarm_id = ? ORDER BY at", (alarm_id,))
+        return {chat_id: (name, at) for chat_id, name, at in rows}
+
+    def forget_acknowledged(self, alarm_id: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM acknowledged WHERE alarm_id = ?", (alarm_id,))
+            self._mark_stale(alarm_id)
+
+    def drop_unsent_notice(self, topic: str, chat_id: int) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM messages WHERE part = 'notice' AND topic = ? AND chat_id = ? "
+                             "AND message_id IS NULL", (topic, chat_id))
+
+    def _mark_stale(self, alarm_id: str) -> None:
+        self._db.execute("UPDATE messages SET stale = 1 WHERE part = 'text' AND alarm_id = ?", (alarm_id,))
+
     # sending ---------------------------------------------------------------
 
     def next_text(self, chat_id: int) -> Waiting | None:
@@ -136,7 +180,7 @@ class Queue:
         A notice about an alarm waits for that alarm's text, and is a reply to it.
         """
         row = self._db.execute("""
-            SELECT m.id, m.text, m.about_time, m.silent, alarm.message_id
+            SELECT m.id, m.text, m.about_time, m.silent, alarm.message_id, m.part, m.topic, m.alarm_id
             FROM messages AS m
             LEFT JOIN messages AS alarm
                 ON m.part = 'notice' AND alarm.part = 'text'
@@ -145,7 +189,7 @@ class Queue:
                 AND (alarm.id IS NULL OR alarm.message_id IS NOT NULL)
             ORDER BY m.refusals, m.part = 'notice', m.id DESC
             LIMIT 1""", (chat_id,)).fetchone()
-        return Waiting(row[0], row[1], row[2], bool(row[3]), row[4]) if row else None
+        return Waiting(row[0], row[1], row[2], bool(row[3]), *row[4:]) if row else None
 
     def next_photo(self, chat_id: int) -> tuple[int, str, int] | None:
         """The newest photo whose text has arrived, with the number of that text to reply to."""
@@ -158,9 +202,16 @@ class Queue:
             ORDER BY photo.id DESC
             LIMIT 1""", (chat_id,)).fetchone()
 
+    def next_edit(self, chat_id: int) -> tuple[int, str, str, int] | None:
+        """The newest alarm message that no longer shows the latest answers."""
+        return self._db.execute("SELECT id, alarm_id, text, message_id FROM messages "
+                                "WHERE chat_id = ? AND stale AND message_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                                (chat_id,)).fetchone()
+
     def mark_sent(self, row_id: int, message_id: int) -> None:
+        """Also for an edited message: it now shows everything."""
         with self._db:
-            self._db.execute("UPDATE messages SET message_id = ? WHERE id = ?", (message_id, row_id))
+            self._db.execute("UPDATE messages SET message_id = ?, stale = 0 WHERE id = ?", (message_id, row_id))
 
     def mark_refused(self, row_id: int) -> None:
         with self._db:
