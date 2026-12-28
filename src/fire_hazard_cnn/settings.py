@@ -136,6 +136,9 @@ def load_secrets(path: Path = SECRETS_PATH) -> Secrets:
     if not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids):
         raise telegram.error("allowed_user_ids", "must be a list of Telegram user IDs without quotes, "
                                                  "such as [123456789]")
+    if int(token.split(":")[0]) in ids:  # an easy mix-up, and then no alarm would ever arrive
+        raise telegram.error("allowed_user_ids", "has the bot's own ID. Put yours there: "
+                                                 "message @userinfobot in Telegram to see it")
     telegram.done()
     if path.stat().st_mode & 0o077:
         # Only a warning: a fire alarm shouldn't stay silent because of this.

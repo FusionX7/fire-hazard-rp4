@@ -1,5 +1,6 @@
 """Alarms must reach Telegram whatever breaks. Uses a stand-in server, so nothing is really sent."""
 
+import email
 import json
 import logging
 import signal
@@ -28,22 +29,41 @@ class StandIn:
 
     def __init__(self):
         self.received = []  # (chat_id, text) of each message it accepted
+        self.photos = []    # (chat_id, jpeg, fields) of each photo it accepted
+        self.order = []     # "text" and "photo", as they arrived
         self.answer = self.accept
+        self.answer_photo = self.accept_photo
         self.server = None
         self.port = 0
 
     def accept(self, chat_id, text):
         self.received.append((chat_id, text))
+        self.order.append("text")
         return 200, {"ok": True, "result": {"message_id": len(self.received), "username": "test_bot"}}
+
+    def accept_photo(self, chat_id, jpeg, fields):
+        self.photos.append((chat_id, jpeg, fields))
+        self.order.append("photo")
+        return 200, {"ok": True, "result": {"message_id": 1000 + len(self.photos)}}
 
     def start(self):
         stand_in = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                body = self.rfile.read(int(self.headers["Content-Length"]))
                 assert self.path.startswith(f"/bot{TOKEN}/")
-                status, answer = stand_in.answer(body.get("chat_id"), body.get("text"))
+                if self.path.endswith("/sendPhoto"):
+                    form = email.message_from_bytes(
+                        b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + body)
+                    fields = {part.get_param("name", header="Content-Disposition"): part.get_payload(decode=True)
+                              for part in form.get_payload()}
+                    jpeg = fields.pop("photo")
+                    fields = {key: json.loads(value) for key, value in fields.items()}
+                    status, answer = stand_in.answer_photo(fields.pop("chat_id"), jpeg, fields)
+                else:
+                    body = json.loads(body)
+                    status, answer = stand_in.answer(body.get("chat_id"), body.get("text"))
                 data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
@@ -111,11 +131,11 @@ class World:
             self.notifier.step()
             self.now += 1
 
-    def alarm(self, kind="fire"):
+    def alarm(self, kind="fire", photo=None):
         self.count += 1
         camera = f"camera {self.count}"
         self.shared.write_alarm(Alarm(id=f"alarm-{self.count:03}", camera=camera, kind=kind,
-                                      confidence=0.87, started_at=self.clock()))
+                                      confidence=0.87, started_at=self.clock()), photo)
         return camera
 
 
@@ -307,7 +327,157 @@ def test_revoked_token_stops_the_program_and_keeps_the_alarm(world, server):
     assert cameras(server.texts()) == [camera]
 
 
+# photos ----------------------------------------------------------------------
+
+JPEG = b"\xff\xd8 pretend \r\n photo \x00 \xff\xd9"
+
+
+def test_photo_follows_the_text_as_a_silent_reply(world, server):
+    world.alarm()  # an earlier message, so that the numbers differ
+    world.run(2)
+    world.alarm(photo=JPEG)
+    world.run(1)
+    assert (len(server.received), server.photos) == (2, [])
+    world.run(10)
+
+    [(chat_id, jpeg, fields)] = server.photos
+    assert (chat_id, jpeg) == (ANN, JPEG)
+    assert fields["disable_notification"] is True
+    assert fields["reply_parameters"] == {"message_id": 2, "allow_sending_without_reply": True}
+    assert len(server.received) == 2
+
+
+def test_after_an_outage_every_text_goes_before_any_photo(world, server):
+    server.stop()
+    for number in (b"1", b"2", b"3"):
+        world.alarm(photo=JPEG + number)
+    world.run(30)
+    server.start()
+    world.run(20)
+
+    assert server.order == ["text"] * 3 + ["photo"] * 3
+    replies = {jpeg[-1:]: fields["reply_parameters"]["message_id"] for _, jpeg, fields in server.photos}
+    assert replies == {b"3": 1, b"2": 2, b"1": 3}  # each photo answers its own text
+
+
+def test_text_arrives_and_later_alarms_are_on_time_while_photos_fail(world, server):
+    server.answer_photo = lambda *args: refuse(502, "Bad Gateway")
+    first = world.alarm(photo=JPEG)
+    world.run(30)
+    second = world.alarm(photo=JPEG)
+    world.run(1)
+
+    assert cameras(server.texts()) == [first, second]  # within the same second
+
+    server.answer_photo = server.accept_photo
+    world.run(61)
+    assert len(server.photos) == 2
+
+
+@pytest.mark.parametrize("answer, tries", [
+    (lambda: refuse(400, "Bad Request: IMAGE_PROCESS_FAILED"), 1),  # it won't get better
+    (lambda: refuse(502, "Bad Gateway"), 5),                         # it may
+])
+def test_how_often_a_photo_is_tried(world, server, answer, tries):
+    count = []
+    server.answer_photo = lambda *args: (count.append(1), answer())[1]
+    world.alarm(photo=JPEG)
+    world.run(90)
+    assert len(count) == tries
+
+
+def test_refused_photo_does_not_delay_the_next_alarm(world, server):
+    server.answer_photo = lambda *args: refuse(400, "Bad Request: IMAGE_PROCESS_FAILED")
+    world.alarm(photo=JPEG)
+    world.run(3)
+    world.alarm()
+    world.run(1)
+    assert len(server.received) == 2
+
+
+def test_waits_as_long_as_telegram_asks_for_photos_too(world, server):
+    server.answer_photo = lambda *args: refuse(429, "Too Many Requests", retry_after=7)
+    world.alarm(photo=JPEG)
+    world.run(2)
+    server.answer_photo = server.accept_photo
+    world.run(6)
+    assert server.photos == []
+    world.run(2)
+    assert len(server.photos) == 1
+
+
+def test_deleted_photo_is_skipped_and_the_others_still_arrive(world, server):
+    server.stop()
+    world.alarm(photo=JPEG + b"1")
+    world.alarm(photo=JPEG + b"2")
+    world.run(5)
+    world.shared.snapshot_path("alarm-002").unlink()  # the one that would go first
+    server.start()
+    world.run(20)
+    assert len(server.received) == 2
+    assert [jpeg for _, jpeg, _ in server.photos] == [JPEG + b"1"]
+
+
+def test_alarm_without_a_photo_is_not_an_error(world, server, caplog):
+    world.alarm()
+    world.run(5)
+    assert len(server.received) == 1
+    assert "photo" not in caplog.text
+
+
+def test_photo_waits_until_its_own_text_has_arrived(world):
+    world.queue.add("a", [ANN], "text", None, photo=True)
+    assert world.queue.next_photo(ANN) is None
+    world.queue.mark_sent(world.queue.next_text(ANN)[0], 55)
+    assert world.queue.next_photo(ANN)[1:] == ("a", 55)
+
+
+def test_waiting_photo_is_sent_once_after_a_restart(world, server):
+    world.alarm(photo=JPEG)
+    world.run(1)
+    world.stop()
+    world.start()
+    world.run(5)
+    world.stop()
+    world.start()
+    world.run(5)
+    assert (len(server.received), len(server.photos)) == (1, 1)
+
+
+def test_someone_who_blocked_the_bot_does_not_hold_up_photos(world, server):
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    server.answer = lambda chat, text: refuse(403, "Forbidden") if chat == ANN else server.accept(chat, text)
+    world.alarm(photo=JPEG)
+    world.run(5)
+    assert [chat for chat, _, _ in server.photos] == [BOB]
+
+
 # the queue -------------------------------------------------------------------
+
+def test_queue_from_before_photos_is_upgraded(world, server, tmp_path):
+    """An alarm that was already sent stays sent, without its photo turning up days later."""
+    world.stop()
+    path = tmp_path / "data" / "notifier.sqlite3"
+    path.unlink()
+    old = sqlite3.connect(path)
+    old.execute("""CREATE TABLE messages (id INTEGER PRIMARY KEY, alarm_id TEXT NOT NULL, chat_id INTEGER NOT NULL,
+                   text TEXT NOT NULL, about_time REAL, refusals INTEGER NOT NULL DEFAULT 0, message_id INTEGER,
+                   UNIQUE (alarm_id, chat_id))""")
+    old.execute("INSERT INTO messages VALUES (1, 'alarm-001', 111, 'sent before', NULL, 0, 55)")
+    old.execute("INSERT INTO messages VALUES (2, 'alarm-002', 111, 'still waiting', NULL, 1, NULL)")
+    old.commit()
+    old.close()
+    world.alarm(photo=JPEG)
+    world.alarm(photo=JPEG)
+
+    for _ in range(2):  # the second start finds the new kind of queue
+        world.start()
+        world.run(5)
+        world.stop()
+    assert server.texts() == ["still waiting"]
+    assert server.photos == []
+
 
 def test_unreadable_alarm_is_still_reported(world, server):
     world.shared.alarms_dir.mkdir(parents=True)

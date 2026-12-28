@@ -8,6 +8,7 @@ Errors come in three kinds, because each needs a different answer:
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -51,9 +52,21 @@ class Telegram:
         """Send a message and return its number in that chat."""
         return self._call("sendMessage", chat_id=chat_id, text=text)["message_id"]
 
-    def _call(self, method: str, **params: Any) -> dict:
+    def send_photo(self, chat_id: int, jpeg: bytes, reply_to: int) -> int:
+        """Send a photo as a reply, without a sound, and return its number in that chat."""
+        # The photo still goes out if the message it answers was deleted.
+        reply = {"message_id": reply_to, "allow_sending_without_reply": True}
+        return self._call("sendPhoto", photo=jpeg, chat_id=chat_id, disable_notification=True,
+                          reply_parameters=reply)["message_id"]
+
+    def _call(self, method: str, photo: bytes | None = None, **params: Any) -> dict:
+        if photo is None:
+            body = {"json": params}
+        else:  # a file can't travel as JSON, so it goes as a form, with JSON inside the fields
+            body = {"data": {key: json.dumps(value) for key, value in params.items()},
+                    "files": {"photo": ("photo.jpg", photo, "image/jpeg")}}
         try:
-            response = self._session.post(f"{self._url}/{method}", json=params, timeout=TIMEOUT_S)
+            response = self._session.post(f"{self._url}/{method}", timeout=TIMEOUT_S, **body)
         except requests.RequestException as e:
             # The original error names the web address, and so the token. "from None" drops it.
             raise Unreachable(type(e).__name__) from None

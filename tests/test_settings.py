@@ -122,6 +122,7 @@ def test_printing_secrets_hides_the_token(secrets_file):
     {"ids": "[true]"},
     {"ids": "[-100123]"},                   # a group, where anyone could press the buttons
     {"ids": "111"},
+    {"ids": "[111, 123456789]"},            # the bot's own ID, which is the start of the token
     {"extra": f'bot_tokn = "{TOKEN}"'},
 ])
 def test_wrong_secrets_are_refused_without_showing_the_token(secrets_file, bad):
