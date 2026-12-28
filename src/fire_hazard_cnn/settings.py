@@ -27,6 +27,10 @@ PROJECT_DIR = Path(__file__).resolve().parents[2]
 SETTINGS_PATH = PROJECT_DIR / "settings.toml"
 SECRETS_PATH = PROJECT_DIR / "secrets.toml"
 
+# Where the fake detector writes, far from the real one.
+FAKE_DATA_DIR = PROJECT_DIR / "runs/fake/data"
+FAKE_LIVE_DIR = PROJECT_DIR / "runs/fake/live"
+
 MEMORY_DIR = Path("/dev/shm")  # a folder kept in memory. Linux has it, macOS doesn't
 
 _TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{30,}")

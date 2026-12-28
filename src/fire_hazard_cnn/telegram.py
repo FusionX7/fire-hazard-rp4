@@ -39,6 +39,11 @@ class Refused(TelegramError):
         self.retry_after_s = retry_after_s  # set when we sent too many messages
 
 
+def _reply(message_id: int) -> dict:
+    # It still goes out if the message it answers was deleted.
+    return {"message_id": message_id, "allow_sending_without_reply": True}
+
+
 class Telegram:
     def __init__(self, token: str, api_url: str = API_URL) -> None:
         self._url = f"{api_url}/bot{token}"
@@ -48,16 +53,15 @@ class Telegram:
         """The bot's username. Also shows that the token works."""
         return self._call("getMe")["username"]
 
-    def send_text(self, chat_id: int, text: str) -> int:
+    def send_text(self, chat_id: int, text: str, reply_to: int | None = None, silent: bool = False) -> int:
         """Send a message and return its number in that chat."""
-        return self._call("sendMessage", chat_id=chat_id, text=text)["message_id"]
+        reply = {} if reply_to is None else {"reply_parameters": _reply(reply_to)}
+        return self._call("sendMessage", chat_id=chat_id, text=text, disable_notification=silent, **reply)["message_id"]
 
     def send_photo(self, chat_id: int, jpeg: bytes, reply_to: int) -> int:
         """Send a photo as a reply, without a sound, and return its number in that chat."""
-        # The photo still goes out if the message it answers was deleted.
-        reply = {"message_id": reply_to, "allow_sending_without_reply": True}
         return self._call("sendPhoto", photo=jpeg, chat_id=chat_id, disable_notification=True,
-                          reply_parameters=reply)["message_id"]
+                          reply_parameters=_reply(reply_to))["message_id"]
 
     def _call(self, method: str, photo: bytes | None = None, **params: Any) -> dict:
         if photo is None:

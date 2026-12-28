@@ -10,8 +10,9 @@ Cases:
     alarm        fire for 20 s, then all clear
     long-fire    smoke first, then fire as well, for 2 min 30 s in total
     camera-lost  the camera drops out for 20 s, then comes back
+    hot          the Pi overheats for 20 s, then cools down
     killed       the detector dies in the middle of an alarm
-    all          the four above, in that order
+    all          the five above, in that order
 
 After the last case it keeps reporting "all fine" until you press Ctrl-C.
 Otherwise the other programs would report a dead detector after every case.
@@ -32,10 +33,10 @@ import cv2
 import numpy as np
 
 from fire_hazard_cnn.contract import Alarm, DetectorState, SharedFiles, new_alarm_id
+from fire_hazard_cnn.settings import FAKE_DATA_DIR, FAKE_LIVE_DIR
 
 CAMERA = "TEST camera"
 CONFIDENCE = 0.87
-CPU_TEMP_C = 55.0
 TICK_S = 1.0
 
 BOXES = {"fire": (380, 170, 500, 310), "smoke": (120, 90, 330, 250)}  # left, top, right, bottom
@@ -52,6 +53,7 @@ class Step:
     says: str
     kinds: tuple[str, ...] = ()
     camera_ok: bool = True
+    cpu_temp_c: float = 55.0
 
 
 CASES: dict[str, tuple[Step, ...]] = {
@@ -70,6 +72,11 @@ CASES: dict[str, tuple[Step, ...]] = {
         Step(5, "all fine"),
         Step(20, "camera lost", camera_ok=False),
         Step(5, "camera is back"),
+    ),
+    "hot": (
+        Step(5, "all fine"),
+        Step(20, "too hot", cpu_temp_c=84.0),
+        Step(5, "cooled down"),
     ),
     "killed": (
         Step(5, "all fine"),
@@ -157,7 +164,7 @@ class FakeDetector:
             kinds=step.kinds,
             alarm_started_at=self._alarm.started_at if self._alarm else None,
             camera_ok=step.camera_ok,
-            cpu_temp_c=CPU_TEMP_C,
+            cpu_temp_c=step.cpu_temp_c,
         ))
 
 
@@ -179,8 +186,8 @@ def another_detector_runs(shared: SharedFiles, sleep: Callable[[float], None] = 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Play a scripted alarm without a camera or a fire.")
     parser.add_argument("case", choices=[*CASES, "all"])
-    parser.add_argument("--data-dir", type=Path, default=Path("runs/fake/data"), help="alarms and photos")
-    parser.add_argument("--live-dir", type=Path, default=Path("runs/fake/live"), help="state.json and latest.jpg")
+    parser.add_argument("--data-dir", type=Path, default=FAKE_DATA_DIR, help="alarms and photos")
+    parser.add_argument("--live-dir", type=Path, default=FAKE_LIVE_DIR, help="state.json and latest.jpg")
     args = parser.parse_args()
 
     shared = SharedFiles(args.data_dir, args.live_dir)

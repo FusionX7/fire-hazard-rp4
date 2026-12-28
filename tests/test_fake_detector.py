@@ -104,6 +104,11 @@ def test_lost_camera_freezes_the_picture_but_not_the_state(player):
     assert player.shared.list_alarm_ids() == []
 
 
+def test_hot_case_goes_over_the_limit_and_back(player):
+    temps = [m.state.cpu_temp_c for m in player.play("hot")]
+    assert temps == [55.0] * 5 + [84.0] * 20 + [55.0] * 5
+
+
 def test_two_cases_in_a_row_give_two_alarms(player):
     player.play("alarm")
     player.play("alarm")

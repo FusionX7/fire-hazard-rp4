@@ -1,17 +1,17 @@
-"""Sends every new alarm to Telegram, and keeps trying until each one has arrived.
+"""Tells you on Telegram about alarms, and about anything that stops the detector from seeing.
 
-The text goes first, because it is small and gets through a weak connection.
-The photo follows as a silent reply. A photo never holds up a text.
+    uv run python -m fire_hazard_cnn.notifier          # the real detector
+    uv run python -m fire_hazard_cnn.notifier --fake   # the fake one, marked TEST
 
-    uv run python -m fire_hazard_cnn.notifier
-
-To try it with the fake detector, run this in a second terminal:
-
-    uv run python -m fire_hazard_cnn.notifier --data-dir runs/fake/data
+What it sends:
+    a new alarm      the text first, because it is small and gets through a weak
+                     connection, then the photo. A photo never holds up a text
+    a long alarm     an update every minute, then an all-clear
+    device trouble   camera lost, detector stopped or Pi overheating, and when it's over
 
 Every message goes into a queue on disk (notifier.sqlite3 in the data folder)
 before it is sent, and is marked as sent only once Telegram confirms it. So
-nothing is lost if the internet, this program or the power goes. The price is
+no alarm is lost if the internet, this program or the power goes. The price is
 that a message can arrive twice, if the connection drops after Telegram got it
 but before we heard back. For a fire alarm, twice is better than never.
 """
@@ -24,10 +24,10 @@ import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
-from pathlib import Path
 
-from fire_hazard_cnn.contract import ContractError, SharedFiles
-from fire_hazard_cnn.settings import SettingsError, load_secrets, load_settings
+from fire_hazard_cnn.contract import ContractError, DetectorState, SharedFiles
+from fire_hazard_cnn.message_queue import Queue
+from fire_hazard_cnn.settings import FAKE_DATA_DIR, FAKE_LIVE_DIR, SettingsError, load_secrets, load_settings
 from fire_hazard_cnn.telegram import BadToken, Refused, Telegram, TelegramError, Unreachable
 
 log = logging.getLogger(__name__)
@@ -38,97 +38,15 @@ PHOTO_WAITS_S = (2, 5, 15, 60)  # the same, when only the photo fails
 REFUSED_WAIT_S = 60.0  # when Telegram says no for one chat, such as "bot was blocked by the user"
 LATE_AFTER_S = 60.0
 
-
-# --------------------------------------------------------------------------- the queue
-
-class Queue:
-    """Messages waiting on disk. Only one notifier can have it open."""
-
-    def __init__(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(path, timeout=1)
-        try:
-            # Two notifiers would send everything twice, so the first one locks the file.
-            # The lock goes away by itself if the program dies.
-            self._db.execute("PRAGMA locking_mode = EXCLUSIVE")
-            self._db.execute("BEGIN EXCLUSIVE")
-            with self._db:
-                self._create_table()
-        except BaseException:
-            self._db.close()
-            raise
-
-    def _create_table(self) -> None:
-        columns = [row[1] for row in self._db.execute("PRAGMA table_info(messages)")]
-        if "part" in columns:
-            return
-        if columns:  # made before photos were added
-            self._db.execute("ALTER TABLE messages RENAME TO old_messages")
-        self._db.execute("""
-            CREATE TABLE messages (
-                id         INTEGER PRIMARY KEY,
-                alarm_id   TEXT NOT NULL,
-                chat_id    INTEGER NOT NULL,
-                part       TEXT NOT NULL,               -- "text" or "photo"
-                text       TEXT,
-                about_time REAL,                        -- when the alarm started
-                refusals   INTEGER NOT NULL DEFAULT 0,
-                gave_up    INTEGER NOT NULL DEFAULT 0,  -- 1 for a photo that can't be sent
-                message_id INTEGER,                     -- Telegram's number. Empty until sent
-                UNIQUE (alarm_id, chat_id, part)
-            )""")
-        if columns:
-            self._db.execute(
-                "INSERT INTO messages (id, alarm_id, chat_id, part, text, about_time, refusals, message_id) "
-                "SELECT id, alarm_id, chat_id, 'text', text, about_time, refusals, message_id FROM old_messages")
-            self._db.execute("DROP TABLE old_messages")
-
-    def close(self) -> None:
-        self._db.close()
-
-    def alarm_ids(self) -> set[str]:
-        return {row[0] for row in self._db.execute("SELECT DISTINCT alarm_id FROM messages")}
-
-    def add(self, alarm_id: str, chat_ids: Sequence[int], text: str, about_time: float | None, photo: bool) -> None:
-        with self._db:  # all of it or nothing
-            for chat_id in chat_ids:
-                self._db.execute(
-                    "INSERT OR IGNORE INTO messages (alarm_id, chat_id, part, text, about_time) "
-                    "VALUES (?, ?, 'text', ?, ?)", (alarm_id, chat_id, text, about_time))
-                if photo:
-                    self._db.execute("INSERT OR IGNORE INTO messages (alarm_id, chat_id, part) "
-                                     "VALUES (?, ?, 'photo')", (alarm_id, chat_id))
-
-    def next_text(self, chat_id: int) -> tuple[int, str, float | None] | None:
-        """The newest alarm first: after an outage, the fire burning now matters most.
-
-        A refused message goes behind the others, so it can't hold them up.
-        """
-        return self._db.execute(
-            "SELECT id, text, about_time FROM messages "
-            "WHERE chat_id = ? AND part = 'text' AND message_id IS NULL "
-            "ORDER BY refusals, id DESC LIMIT 1", (chat_id,)).fetchone()
-
-    def next_photo(self, chat_id: int) -> tuple[int, str, int] | None:
-        """The newest photo whose text has arrived, with the number of that text to reply to."""
-        return self._db.execute(
-            "SELECT photo.id, photo.alarm_id, text.message_id FROM messages AS photo "
-            "JOIN messages AS text USING (alarm_id, chat_id) "
-            "WHERE photo.chat_id = ? AND photo.part = 'photo' AND photo.message_id IS NULL AND NOT photo.gave_up "
-            "AND text.part = 'text' AND text.message_id IS NOT NULL "
-            "ORDER BY photo.id DESC LIMIT 1", (chat_id,)).fetchone()
-
-    def mark_sent(self, row_id: int, message_id: int) -> None:
-        with self._db:
-            self._db.execute("UPDATE messages SET message_id = ? WHERE id = ?", (message_id, row_id))
-
-    def mark_refused(self, row_id: int) -> None:
-        with self._db:
-            self._db.execute("UPDATE messages SET refusals = refusals + 1 WHERE id = ?", (row_id,))
-
-    def give_up(self, row_id: int) -> None:
-        with self._db:
-            self._db.execute("UPDATE messages SET gave_up = 1 WHERE id = ?", (row_id,))
+UPDATE_EVERY_S = 60.0
+# After a restart the detector needs a moment before it sees the fire again. Without
+# this wait, that moment would look like an all-clear.
+ALL_CLEAR_AFTER_S = 5.0
+STARTUP_S = 60.0  # how long the detector may take to start before we call it stopped
+TROUBLE_AFTER_S = 10.0  # camera or heat trouble shorter than this isn't worth a message
+FINE_AFTER_S = 10.0  # and it must be over for this long before we say so
+HOT_C = 80.0  # the Pi slows itself down from here
+COOL_C = 75.0
 
 
 # --------------------------------------------------------------------------- the words
@@ -141,16 +59,42 @@ def alarm_text(kind: str, camera: str, confidence: float, started_at: float) -> 
             f"Confidence: {confidence:.0%}")
 
 
+def duration(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "less than a minute"
+    return f"{minutes} min" if minutes < 120 else f"{minutes // 60} hours"
+
+
 def late_note(about_time: float | None, now: float) -> str:
     """Says so when a message is old, so that an old alarm isn't taken for a new one."""
     if about_time is None or now - about_time < LATE_AFTER_S:
         return ""
-    minutes = int((now - about_time) // 60)
-    ago = f"{minutes} min" if minutes < 120 else f"{minutes // 60} hours"
-    return f"⏱ Sent late: this alarm started {ago} ago.\n\n"
+    return f"⏱ Sent late. This is from {duration(now - about_time)} ago.\n\n"
 
 
 # --------------------------------------------------------------------------- the notifier
+
+class Watch:
+    """Decides when trouble is worth a message, so that a short hiccup isn't."""
+
+    def __init__(self, in_trouble: bool, trouble_after_s: float) -> None:
+        self.in_trouble = in_trouble
+        self._trouble_after_s = trouble_after_s
+        self._changed_at: float | None = None
+
+    def changed(self, trouble: bool | None, now: float) -> bool:
+        """True once each time trouble starts or ends. ``trouble`` is None when we can't tell."""
+        if trouble is None or trouble == self.in_trouble:
+            self._changed_at = None
+            return False
+        if self._changed_at is None:
+            self._changed_at = now
+        if now - self._changed_at < (self._trouble_after_s if trouble else FINE_AFTER_S):
+            return False
+        self.in_trouble, self._changed_at = trouble, None
+        return True
+
 
 class Notifier:
     def __init__(
@@ -161,6 +105,7 @@ class Notifier:
         chat_ids: Sequence[int],
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        label: str = "",
     ) -> None:
         self._shared = shared
         self._queue = queue
@@ -168,6 +113,7 @@ class Notifier:
         self._chat_ids = tuple(chat_ids)
         self._clock = clock
         self._monotonic = monotonic
+        self._label = label  # goes in front of every message
         self._queued = queue.alarm_ids()
         self._failures = 0  # in a row, for all chats together
         self._offline_until = float("-inf")
@@ -175,10 +121,32 @@ class Notifier:
         self._photo_failures = 0
         self._photos_wait_until = float("-inf")
 
+        # The alarm we are following, also if it started before this program did.
+        self._alarm = queue.ongoing("alarm")
+        self._next_update_at = monotonic() + UPDATE_EVERY_S
+        self._no_alarm_since: float | None = None
+
+        self._started_at = monotonic()
+        self._detector_seen = False
+        self._watches = {
+            topic: Watch(in_trouble=queue.ongoing(topic) is not None, trouble_after_s=wait)
+            # A status is already 10 s old when it counts as stopped, so no need to wait more.
+            for topic, wait in (("detector", 0.0), ("camera", TROUBLE_AFTER_S), ("heat", TROUBLE_AFTER_S))
+        }
+
     def step(self) -> None:
         """Run this once a second."""
+        # The state is read before the alarms: the detector writes them the other
+        # way round, so an alarm that the state names must be in the list.
+        state = self._shared.read_state()
+        if not self._shared.is_fresh(state):
+            state = None  # the detector isn't running, so we don't know anything
         self._queue_new_alarms()
+        self._follow_alarm(state)
+        self._watch_devices(state)
         self._send_waiting()
+
+    # alarms ----------------------------------------------------------------
 
     def _queue_new_alarms(self) -> None:
         for alarm_id in self._shared.list_alarm_ids():
@@ -198,9 +166,95 @@ class Notifier:
                 text = alarm_text(alarm.kind, alarm.camera, alarm.confidence, started_at)
             # The detector saves the photo before the alarm, so if there is one, it is here by now.
             photo = self._shared.snapshot_path(alarm_id).exists()
-            self._queue.add(alarm_id, self._chat_ids, text, started_at, photo)
+            self._queue.add_alarm(alarm_id, self._chat_ids, text, started_at, photo)
             self._queued.add(alarm_id)
             log.info("alarm %s queued", alarm_id)
+
+    def _follow_alarm(self, state: DetectorState | None) -> None:
+        """Send an update every minute while an alarm lasts, then an all-clear."""
+        now = self._monotonic()
+        if state is not None and state.alarm_on:
+            self._no_alarm_since = None
+            if self._alarm is None or self._alarm.alarm_id != state.alarm_id:
+                self._start_following(state)
+            elif state.camera_ok and now >= self._next_update_at:
+                self._next_update_at = max(self._next_update_at, now - UPDATE_EVERY_S) + UPDATE_EVERY_S
+                self._add_notice("alarm", f"{'🔥' if 'fire' in state.kinds else '💨'} Still seeing "
+                                          f"{' and '.join(state.kinds)} after {self._lasted('alarm')}", ends=False)
+            return
+
+        # Only a working detector with a working camera can say that it's over.
+        if state is None or not state.camera_ok or self._alarm is None:
+            self._no_alarm_since = None
+            return
+        if self._no_alarm_since is None:
+            self._no_alarm_since = now
+        if now - self._no_alarm_since >= ALL_CLEAR_AFTER_S:
+            self._add_notice("alarm", f"✅ All clear: the camera no longer sees fire or smoke. "
+                                      f"The alarm lasted {self._lasted('alarm')}.\n"
+                                      "Go and check that the fire is really out.", ends=True, silent=True)
+            self._alarm = None
+
+    def _start_following(self, state: DetectorState) -> None:
+        alarm_id = state.alarm_id
+        if alarm_id not in self._queued:
+            log.error("the detector reports alarm %s, but its file isn't there", alarm_id)
+            self._queue.add_alarm(alarm_id, self._chat_ids, f"⚠️ {' and '.join(state.kinds).upper()} detected, "
+                                  "but the details couldn't be saved. Check the camera.",
+                                  state.alarm_started_at, photo=False)
+            self._queued.add(alarm_id)
+        self._queue.start("alarm", self._clock(), alarm_id)
+        self._alarm = self._queue.ongoing("alarm")
+        self._next_update_at = self._monotonic() + UPDATE_EVERY_S
+
+    # devices ---------------------------------------------------------------
+
+    def _watch_devices(self, state: DetectorState | None) -> None:
+        now = self._monotonic()
+        self._detector_seen = self._detector_seen or state is not None
+        stopped = camera_lost = hot = None  # None means that we can't tell
+        if state is not None:
+            stopped = False
+            camera_lost = not state.camera_ok
+            if state.cpu_temp_c is not None:
+                hot = True if state.cpu_temp_c >= HOT_C else False if state.cpu_temp_c < COOL_C else None
+        elif self._detector_seen or now - self._started_at >= STARTUP_S:
+            stopped = True
+
+        if self._watches["detector"].changed(stopped, now):
+            if stopped:
+                alarm = "\nAn alarm was on when it stopped, so check the place now." if self._alarm else ""
+                self._add_notice("detector", "⚠️ The detector isn't running. "
+                                             f"You won't be warned of a fire until it is.{alarm}", ends=False)
+            else:
+                self._add_notice("detector", f"👍 The detector is running again after {self._lasted('detector')}",
+                                 ends=True, silent=True)
+        if self._watches["camera"].changed(camera_lost, now):
+            if camera_lost:
+                self._add_notice("camera", "📷 Camera lost. You won't be warned of a fire until it is back.\n"
+                                           "Check its cable and power.", ends=False)
+            else:
+                self._add_notice("camera", f"👍 The camera is back after {self._lasted('camera')}",
+                                 ends=True, silent=True)
+        if self._watches["heat"].changed(hot, now):
+            if hot:
+                self._add_notice("heat", f"🌡 The Pi is too hot: {state.cpu_temp_c:.0f} °C. It may slow down "
+                                         "or stop. Check its fan, and that air can reach it.", ends=False)
+            else:
+                self._add_notice("heat", f"👍 The Pi has cooled down to {state.cpu_temp_c:.0f} °C",
+                                 ends=True, silent=True)
+
+    def _add_notice(self, topic: str, text: str, *, ends: bool, silent: bool = False) -> None:
+        alarm_id = self._alarm.alarm_id if topic == "alarm" and self._alarm else None
+        self._queue.add_notice(topic, self._chat_ids, text, self._clock(),
+                               ends=ends, alarm_id=alarm_id, silent=silent)
+        log.info("%s: %s", topic, text.splitlines()[0])
+
+    def _lasted(self, topic: str) -> str:
+        ongoing = self._queue.ongoing(topic)
+        return duration(self._clock() - ongoing.since if ongoing else 0)
+
+    # sending ---------------------------------------------------------------
 
     def _send_waiting(self) -> None:
         """At most one message to each chat. Everyone's texts go before anyone's photo."""
@@ -211,9 +265,9 @@ class Notifier:
             waiting = None if self._must_wait(chat_id) else self._queue.next_text(chat_id)
             if waiting is None:
                 continue
-            row_id, text, about_time = waiting
+            text = self._label + late_note(waiting.about_time, self._clock()) + waiting.text
             try:
-                message_id = self._telegram.send_text(chat_id, late_note(about_time, self._clock()) + text)
+                message_id = self._telegram.send_text(chat_id, text, waiting.reply_to, waiting.silent)
             except Unreachable as e:
                 wait = _wait(OFFLINE_WAITS_S, self._failures)
                 self._failures += 1
@@ -223,13 +277,13 @@ class Notifier:
             except Refused as e:
                 self._failures = 0
                 if e.retry_after_s is None:  # too many messages isn't this message's fault
-                    self._queue.mark_refused(row_id)
+                    self._queue.mark_refused(waiting.id)
                 self._make_wait(chat_id, e.retry_after_s or REFUSED_WAIT_S, e)
                 continue
             self._failures = 0
-            self._queue.mark_sent(row_id, message_id)
+            self._queue.mark_sent(waiting.id, message_id)
             sent_text.add(chat_id)
-            log.info("sent an alarm to user %d", chat_id)
+            log.info("sent a message to user %d", chat_id)
 
         for chat_id in self._chat_ids:
             if self._monotonic() < self._photos_wait_until:
@@ -282,7 +336,7 @@ def _wait(waits: Sequence[float], failures: int) -> float:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Send alarms to Telegram.")
-    parser.add_argument("--data-dir", type=Path, help="where the alarms are (default: from settings.toml)")
+    parser.add_argument("--fake", action="store_true", help="follow the fake detector, and mark messages as TEST")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
 
@@ -290,7 +344,9 @@ def main() -> None:
         settings, secrets = load_settings(), load_secrets()
     except SettingsError as e:
         raise SystemExit(str(e)) from None
-    data_dir = args.data_dir or settings.data_dir
+    shared, data_dir, label = settings.shared_files(), settings.data_dir, ""
+    if args.fake:
+        shared, data_dir, label = SharedFiles(FAKE_DATA_DIR, FAKE_LIVE_DIR), FAKE_DATA_DIR, "🧪 TEST\n"
 
     try:
         queue = Queue(data_dir / "notifier.sqlite3")
@@ -298,8 +354,8 @@ def main() -> None:
         raise SystemExit(f"Can't open the queue in {data_dir}: {e}. Is another notifier running?") from None
 
     telegram = Telegram(secrets.bot_token)
-    notifier = Notifier(SharedFiles(data_dir, settings.live_dir), queue, telegram, secrets.allowed_user_ids)
-    log.info("watching %s", data_dir / "alarms")
+    notifier = Notifier(shared, queue, telegram, secrets.allowed_user_ids, label=label)
+    log.info("watching %s", data_dir)
     try:
         try:
             log.info("connected to Telegram as @%s", telegram.get_name())

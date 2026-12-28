@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 
@@ -16,8 +17,10 @@ import pytest
 
 from fire_hazard_cnn import notifier as module
 from fire_hazard_cnn import telegram as telegram_module
-from fire_hazard_cnn.contract import Alarm, SharedFiles
-from fire_hazard_cnn.notifier import Notifier, Queue
+from fire_hazard_cnn.contract import Alarm, DetectorState, SharedFiles
+from fire_hazard_cnn.fake_detector import CASES, FakeDetector
+from fire_hazard_cnn.message_queue import Queue
+from fire_hazard_cnn.notifier import Notifier, duration
 from fire_hazard_cnn.telegram import BadToken, Refused, Telegram, Unreachable
 
 TOKEN = "123456789:" + "FAKE-token_for_tests" * 2
@@ -30,6 +33,7 @@ class StandIn:
     def __init__(self):
         self.received = []  # (chat_id, text) of each message it accepted
         self.photos = []    # (chat_id, jpeg, fields) of each photo it accepted
+        self.fields = []    # everything sent along with each text
         self.order = []     # "text" and "photo", as they arrived
         self.answer = self.accept
         self.answer_photo = self.accept_photo
@@ -63,7 +67,10 @@ class StandIn:
                     status, answer = stand_in.answer_photo(fields.pop("chat_id"), jpeg, fields)
                 else:
                     body = json.loads(body)
+                    before = len(stand_in.received)
                     status, answer = stand_in.answer(body.get("chat_id"), body.get("text"))
+                    if len(stand_in.received) > before:
+                        stand_in.fields.append(body)
                 data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
@@ -110,7 +117,8 @@ class World:
     def __init__(self, folder, server):
         self.folder, self.server = folder, server
         self.now = 1000.0
-        self.shared = SharedFiles(folder / "data", folder / "live")
+        self.shared = SharedFiles(folder / "data", folder / "live", clock=self.clock, monotonic=lambda: self.now)
+        self.state = DetectorState(cpu_temp_c=55.0)  # what the detector reports. None when it isn't running
         self.count = 0
         self.queue = None
 
@@ -128,6 +136,8 @@ class World:
 
     def run(self, seconds):
         for _ in range(seconds):
+            if self.state:
+                self.shared.write_state(self.state)
             self.notifier.step()
             self.now += 1
 
@@ -137,6 +147,15 @@ class World:
         self.shared.write_alarm(Alarm(id=f"alarm-{self.count:03}", camera=camera, kind=kind,
                                       confidence=0.87, started_at=self.clock()), photo)
         return camera
+
+    def fire(self, *kinds, photo=None):
+        """An alarm that is still going on, unlike alarm()."""
+        self.alarm(kinds[0], photo)
+        self.state = replace(self.state, alarm_id=f"alarm-{self.count:03}", kinds=kinds,
+                             alarm_started_at=self.clock())
+
+    def fire_ends(self):
+        self.state = replace(self.state, alarm_id=None, kinds=(), alarm_started_at=None)
 
 
 @pytest.fixture
@@ -196,8 +215,8 @@ def test_alarms_raised_offline_all_arrive_after_reconnecting(world, server):
     assert cameras(server.texts()) == expected[::-1]  # the newest first
     newest, middle, oldest = server.texts()
     assert "late" not in newest
-    assert "started 1 min ago" in middle
-    assert "started 3 min ago" in oldest
+    assert "from 1 min ago" in middle
+    assert "from 3 min ago" in oldest
 
 
 def test_alarms_raised_offline_arrive_after_a_restart(world, server):
@@ -426,9 +445,9 @@ def test_alarm_without_a_photo_is_not_an_error(world, server, caplog):
 
 
 def test_photo_waits_until_its_own_text_has_arrived(world):
-    world.queue.add("a", [ANN], "text", None, photo=True)
+    world.queue.add_alarm("a", [ANN], "text", None, photo=True)
     assert world.queue.next_photo(ANN) is None
-    world.queue.mark_sent(world.queue.next_text(ANN)[0], 55)
+    world.queue.mark_sent(world.queue.next_text(ANN).id, 55)
     assert world.queue.next_photo(ANN)[1:] == ("a", 55)
 
 
@@ -453,19 +472,321 @@ def test_someone_who_blocked_the_bot_does_not_hold_up_photos(world, server):
     assert [chat for chat, _, _ in server.photos] == [BOB]
 
 
+# a long alarm ----------------------------------------------------------------
+
+def firsts(server, chat_id=ANN):
+    """The first line of each message, without its duration."""
+    return [text.splitlines()[0].split(" after ")[0] for text in server.texts(chat_id)]
+
+
+def test_long_fire_sends_an_update_a_minute_then_an_all_clear(world, server):
+    world.fire("fire", "smoke")
+    world.run(200)
+    world.fire_ends()
+    world.run(100)
+
+    alarm, *updates, clear = server.texts()
+    assert alarm.startswith("🔥 FIRE")
+    assert updates == [f"🔥 Still seeing fire and smoke after {n} min" for n in (1, 2, 3)]
+    assert clear.startswith("✅ All clear") and "lasted 3 min" in clear
+
+
+def test_updates_come_a_minute_apart(world, server):
+    world.fire("smoke")
+    counts = []
+    for _ in range(190):
+        world.run(1)
+        counts.append(len(server.received))
+    arrived = [second for second, (a, b) in enumerate(pairwise([0, *counts])) if b > a]
+    assert arrived == [0, 60, 120, 180]
+
+
+def test_updates_make_a_sound_and_the_all_clear_does_not_and_both_are_replies(world, server):
+    world.alarm()
+    world.run(3)
+    world.fire("fire")
+    world.run(70)
+    world.fire_ends()
+    world.run(10)
+
+    _, alarm, update, clear = server.fields
+    assert [m["disable_notification"] for m in (alarm, update, clear)] == [False, False, True]
+    assert "reply_parameters" not in alarm
+    for message in (update, clear):
+        assert message["reply_parameters"] == {"message_id": 2, "allow_sending_without_reply": True}
+
+
+def test_short_gap_is_not_an_all_clear(world, server):
+    """Such as a detector that restarts, and needs a moment to see the fire again."""
+    world.fire("fire")
+    world.run(10)
+    world.fire_ends()
+    world.run(4)
+    world.fire("fire")
+    world.run(10)
+    assert firsts(server) == ["🔥 FIRE detected"] * 2
+
+
+def test_no_all_clear_while_the_camera_or_detector_is_out(world, server):
+    world.fire("fire")
+    world.run(10)
+    world.fire_ends()
+    world.state = replace(world.state, camera_ok=False)
+    world.run(100)
+    world.state = None
+    world.run(100)
+    assert not any("All clear" in text for text in server.texts())
+
+    world.state = DetectorState()
+    world.run(30)
+    assert sum("All clear" in text for text in server.texts()) == 1
+
+
+def test_no_updates_while_the_camera_is_out(world, server):
+    world.fire("fire")
+    world.state = replace(world.state, camera_ok=False)
+    world.run(200)
+    assert not any("Still seeing" in text for text in server.texts())
+
+
+def test_restart_in_the_middle_still_gives_the_all_clear(world, server):
+    world.fire("fire")
+    world.run(100)
+    world.stop()
+    world.fire_ends()
+    world.start()
+    world.run(10)
+    assert "lasted 1 min" in server.texts()[-1]
+    world.stop()
+    world.start()
+    world.run(100)
+    assert sum("All clear" in text for text in server.texts()) == 1
+
+
+def test_offline_updates_do_not_pile_up(world, server):
+    server.stop()
+    world.fire("fire")
+    world.run(600)
+    server.start()
+    world.run(11)
+    assert firsts(server) == ["⏱ Sent late. This is from 10 min ago.", "🔥 Still seeing fire"]
+
+    server.stop()
+    world.run(300)
+    world.fire_ends()
+    world.run(30)
+    server.start()
+    world.run(20)
+    assert firsts(server)[2:] == ["✅ All clear: the camera no longer sees fire or smoke. The alarm lasted 15 min."]
+
+
+def test_alarm_goes_before_notices(world, server):
+    server.stop()
+    world.alarm()
+    world.state = replace(world.state, camera_ok=False)
+    world.run(30)
+    server.start()
+    world.run(12)
+    assert "FIRE" in server.texts()[0]
+    assert "Camera lost" in server.texts()[1]
+
+
+def test_notice_never_overtakes_its_own_alarm(world, server):
+    server.answer = lambda chat, text: refuse(400, "Bad Request")
+    world.fire("fire")
+    world.run(1)
+    server.answer = server.accept  # tried again after a minute, when an update is waiting too
+    world.run(70)
+    assert firsts(server) == ["⏱ Sent late. This is from 1 min ago.", "🔥 Still seeing fire"]
+    assert server.fields[1]["reply_parameters"]["message_id"] == 1
+
+
+def test_alarm_whose_file_could_not_be_saved_is_still_sent(world, server):
+    world.state = DetectorState(alarm_id="alarm-lost", kinds=("fire",), alarm_started_at=world.clock())
+    world.run(5)
+    [text] = server.texts()
+    assert "FIRE detected" in text and "couldn't be saved" in text
+
+
+def test_old_state_from_a_dead_detector_starts_nothing(world, server):
+    world.shared.write_state(DetectorState(alarm_id="alarm-old", kinds=("fire",), alarm_started_at=world.clock()))
+    world.state = None
+    world.now += 30
+    world.run(20)
+    assert server.received == []
+
+
+# device trouble --------------------------------------------------------------
+
+LOST = {"camera_ok": False}
+HOT = {"cpu_temp_c": 82.4}
+
+
+@pytest.mark.parametrize("trouble, warning, over", [
+    (LOST, "📷 Camera lost", "👍 The camera is back"),
+    (HOT, "🌡 The Pi is too hot: 82 °C", "👍 The Pi has cooled down to 55 °C"),
+])
+def test_warns_once_and_says_when_it_is_over(world, server, trouble, warning, over):
+    fine = world.state
+    world.run(5)
+    world.state = replace(fine, **trouble)
+    world.run(9)
+    assert server.received == []
+    world.run(300)
+    assert len(server.received) == 1
+    world.state = fine
+    world.run(100)
+
+    first, last = server.texts()
+    assert first.startswith(warning) and last.startswith(over)
+    assert [m["disable_notification"] for m in server.fields] == [False, True]
+
+
+@pytest.mark.parametrize("trouble", [LOST, HOT])
+def test_hiccups_are_not_reported(world, server, trouble):
+    fine = world.state
+    for _ in range(5):
+        world.state = replace(fine, **trouble)
+        world.run(8)
+        world.state = fine
+        world.run(8)
+    assert server.received == []
+
+
+@pytest.mark.parametrize("trouble", [LOST, HOT])
+def test_a_moment_of_calm_does_not_end_the_trouble(world, server, trouble):
+    fine = world.state
+    for _ in range(5):
+        world.state = replace(fine, **trouble)
+        world.run(12)
+        world.state = fine
+        world.run(8)
+    assert len(server.received) == 1
+
+
+def test_temperature_around_the_limit_warns_once(world, server):
+    for temp in (81.0, 79.0) * 5:
+        world.state = replace(world.state, cpu_temp_c=temp)
+        world.run(15)
+    assert len(server.received) == 1
+
+
+def test_no_temperature_is_no_trouble(world, server):
+    world.state = DetectorState(cpu_temp_c=None)
+    world.run(100)
+    assert server.received == []
+
+
+def test_stopped_detector_is_reported_within_seconds(world, server):
+    world.run(5)
+    world.state = None
+    world.run(10)
+    assert server.received == []
+    world.run(3)
+    assert "detector isn't running" in server.texts()[0]
+    assert "alarm was on" not in server.texts()[0]
+    world.run(300)
+    assert len(server.received) == 1
+
+    world.state = DetectorState()
+    world.run(30)
+    assert "running again after 5 min" in server.texts()[1]
+
+
+def test_detector_that_stops_during_an_alarm_says_so(world, server):
+    world.fire("fire")
+    world.run(5)
+    world.state = None
+    world.run(100)
+    assert firsts(server) == ["🔥 FIRE detected",
+                              "⚠️ The detector isn't running. You won't be warned of a fire until it is."]
+    assert "alarm was on when it stopped" in server.texts()[1]
+
+
+def test_detector_gets_a_minute_to_start(world, server):
+    world.state = None
+    world.run(60)
+    assert server.received == []
+    world.run(2)
+    assert "detector isn't running" in server.texts()[0]
+
+
+def test_trouble_that_ends_while_the_notifier_is_down_is_closed(world, server):
+    fine = world.state
+    world.state = replace(fine, **LOST)
+    world.run(20)
+    world.stop()
+    world.state = fine
+    world.start()
+    world.run(20)
+    assert firsts(server) == ["📷 Camera lost. You won't be warned of a fire until it is back.", "👍 The camera is back"]
+
+
+CLEAR = "✅ All clear: the camera no longer sees fire or smoke. The alarm lasted"
+FAKE_CASES = {
+    "alarm": ["🔥 FIRE detected", f"{CLEAR} less than a minute."],
+    "long-fire": ["💨 SMOKE detected", *["🔥 Still seeing fire and smoke"] * 2, f"{CLEAR} 2 min."],
+    "camera-lost": ["📷 Camera lost. You won't be warned of a fire until it is back.", "👍 The camera is back"],
+    "hot": ["🌡 The Pi is too hot: 84 °C. It may slow down or stop. Check its fan, and that air can reach it.",
+            "👍 The Pi has cooled down to 55 °C"],
+    "killed": ["🔥 FIRE detected", "⚠️ The detector isn't running. You won't be warned of a fire until it is."],
+}
+
+
+@pytest.mark.parametrize("cases", [[name] for name in CASES] + [list(CASES)], ids="-then-".join)
+def test_each_fake_case_gives_the_right_messages(world, server, cases):
+    """The fake detector and the notifier together, as you would run them. Also one after another."""
+    world.state = None  # the fake detector writes the state here
+    fake = FakeDetector(world.shared, clock=world.clock, monotonic=lambda: world.now,
+                        sleep=lambda _: world.run(1), say=lambda text: None)
+    for name in cases:
+        fake.play(CASES[name])
+    if cases[-1] != "killed":
+        fake.play(CASES["alarm"][:1] * 4)  # all fine for a while
+    world.run(8 if cases[-1] != "killed" else 30)
+    got, expected = firsts(server), [message for name in cases for message in FAKE_CASES[name]]
+    if len(cases) > 1:  # an alarm may overtake the end of the case before it
+        got, expected = sorted(got), sorted(expected)
+    assert got == expected
+
+
+def test_label_marks_every_message(world, server):
+    world.notifier._label = "TEST\n"
+    world.fire("fire")
+    world.run(70)
+    world.state = replace(world.state, camera_ok=False)
+    world.run(20)
+    assert len(server.received) == 3
+    assert all(text.startswith("TEST\n") for text in server.texts())
+
+
+@pytest.mark.parametrize("seconds, words", [
+    (-5, "less than a minute"), (59, "less than a minute"), (60, "1 min"), (7199, "119 min"), (7200, "2 hours")])
+def test_duration(seconds, words):
+    assert duration(seconds) == words
+
+
 # the queue -------------------------------------------------------------------
 
-def test_queue_from_before_photos_is_upgraded(world, server, tmp_path):
-    """An alarm that was already sent stays sent, without its photo turning up days later."""
+@pytest.mark.parametrize("with_photos", [False, True])
+def test_queue_from_earlier_versions_is_upgraded(world, server, tmp_path, with_photos):
+    """Alarms already sent stay sent, and unsent ones still arrive."""
     world.stop()
     path = tmp_path / "data" / "notifier.sqlite3"
     path.unlink()
     old = sqlite3.connect(path)
-    old.execute("""CREATE TABLE messages (id INTEGER PRIMARY KEY, alarm_id TEXT NOT NULL, chat_id INTEGER NOT NULL,
-                   text TEXT NOT NULL, about_time REAL, refusals INTEGER NOT NULL DEFAULT 0, message_id INTEGER,
-                   UNIQUE (alarm_id, chat_id))""")
-    old.execute("INSERT INTO messages VALUES (1, 'alarm-001', 111, 'sent before', NULL, 0, 55)")
-    old.execute("INSERT INTO messages VALUES (2, 'alarm-002', 111, 'still waiting', NULL, 1, NULL)")
+    part = ("part TEXT NOT NULL,", "gave_up INTEGER NOT NULL DEFAULT 0,") if with_photos else ("", "")
+    old.execute(f"""CREATE TABLE messages (id INTEGER PRIMARY KEY, alarm_id TEXT NOT NULL, chat_id INTEGER NOT NULL,
+                    {part[0]} text TEXT, about_time REAL, refusals INTEGER NOT NULL DEFAULT 0, {part[1]}
+                    message_id INTEGER)""")
+    row = "INSERT INTO messages (id, alarm_id, chat_id, text, refusals, message_id"
+    if with_photos:
+        old.execute(f"{row}, part) VALUES (1, 'alarm-001', 111, 'sent before', 0, 55, 'text')")
+        old.execute(f"{row}, part) VALUES (2, 'alarm-001', 111, NULL, 0, 56, 'photo')")
+        old.execute(f"{row}, part) VALUES (3, 'alarm-002', 111, 'still waiting', 1, NULL, 'text')")
+    else:
+        old.execute(f"{row}) VALUES (1, 'alarm-001', 111, 'sent before', 0, 55)")
+        old.execute(f"{row}) VALUES (3, 'alarm-002', 111, 'still waiting', 1, NULL)")
     old.commit()
     old.close()
     world.alarm(photo=JPEG)
@@ -535,14 +856,18 @@ def test_the_token_never_shows_in_errors_or_logs(server, caplog):
 
 PROGRAM = """
 import sys
+from dataclasses import replace
+from pathlib import Path
 from fire_hazard_cnn import notifier as n
 from fire_hazard_cnn.settings import Secrets
 n.load_secrets = lambda: Secrets(bot_token={token!r}, allowed_user_ids=(111,))
+settings = n.load_settings()
+n.load_settings = lambda: replace(settings, data_dir=Path({data!r}), live_dir=Path({data!r}) / "live")
 real = n.Telegram
 n.Telegram = lambda token: real(token, {url!r})
 n.TICK_S = 0.05
 n.OFFLINE_WAITS_S = (0.1,)
-sys.argv = ["notifier", "--data-dir", {data!r}]
+sys.argv = ["notifier"]
 n.main()
 """
 
