@@ -1,0 +1,17 @@
+# Settings for every program: detector, notifier, HomeKit, siren and water.
+# This file is in git, so never put a password or token here. Those go in secrets.toml.
+# Relative paths start from the folder this file is in.
+
+[camera]
+name = "Home camera"  # shown in alarm messages
+
+[detector]
+model = "runs/yolo26n_dfire_int8/weights/best_int8.tflite"
+fire_confidence = 0.30   # ignore boxes below this. Y1 in the tracker decides between 0.25 and 0.30
+smoke_confidence = 0.30
+
+[paths]
+data_dir = "runs/detector/data"  # alarms, photos and labels. Must survive a restart
+# live_dir holds small files rewritten every second. Leave it out to use memory
+# on the Pi (which saves the SD card) and runs/detector/live on a Mac.
+# live_dir = "/some/other/folder"
