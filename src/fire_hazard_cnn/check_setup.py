@@ -1,6 +1,7 @@
 """Checks that everything works on this computer. deploy/install.sh ends with this.
 
-    .venv/bin/python -m fire_hazard_cnn.check_setup
+    .venv/bin/python -m fire_hazard_cnn.check_setup            # every part. Stop the detector first
+    .venv/bin/python -m fire_hazard_cnn.check_setup --running  # is the detector watching?
 
 It takes one picture with the camera and asks Telegram for the bot's name, but
 sends no messages and raises no alarm.
@@ -8,6 +9,7 @@ sends no messages and raises no alarm.
 
 from __future__ import annotations
 
+import argparse
 import statistics
 import tempfile
 import time
@@ -30,6 +32,7 @@ EXPECTED = {
     "AoF06723": set(),
 }
 CAMERA_WAIT_S = 20.0
+START_WAIT_S = 120.0  # a Pi needs a while to load the model
 
 
 class CheckFailed(Exception):
@@ -91,7 +94,32 @@ CHECKS: dict[str, Callable[[], str]] = {
 }
 
 
+def check_running() -> str:
+    shared = load_settings().shared_files()
+    started = time.monotonic()
+    while True:
+        # Not just whether the state is fresh: it could be from just before a restart.
+        writing = shared.detector_is_running()
+        state = shared.read_state()
+        if writing and state is not None and state.camera_ok:
+            temp = f", CPU {state.cpu_temp_c:.0f} °C" if state.cpu_temp_c else ""
+            return f"the detector is watching{temp}"
+        if time.monotonic() - started > START_WAIT_S:
+            raise CheckFailed("the detector runs, but the camera is lost" if writing else
+                              "the detector isn't watching. See why: journalctl -n 50 --user-unit fire-detector")
+        time.sleep(1)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Check that everything works on this computer.")
+    parser.add_argument("--running", action="store_true", help="only check that the detector is watching")
+    if parser.parse_args().running:
+        try:
+            print(f"\nOK      running: {check_running()}")
+        except CheckFailed as e:
+            raise SystemExit(f"\nNOT OK  running: {e}") from None
+        return
+
     failed = []
     results = []
     for name, check in CHECKS.items():

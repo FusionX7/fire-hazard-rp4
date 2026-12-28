@@ -3,13 +3,16 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from fire_hazard_cnn import check_setup
 from fire_hazard_cnn.alarm import Detection
+from fire_hazard_cnn.contract import DetectorState, SharedFiles
 from fire_hazard_cnn.settings import PROJECT_DIR
 
 PICTURE = np.zeros((720, 1280, 3), np.uint8)
@@ -19,6 +22,7 @@ PICTURE = np.zeros((720, 1280, 3), np.uint8)
 
 @pytest.fixture
 def working(monkeypatch):
+    monkeypatch.setattr(sys, "argv", sys.argv)  # put back afterwards
     """Every part works. Tests then break one."""
     def model(path, confidence):
         found = iter([kinds for kinds in check_setup.EXPECTED.values() for _ in range(5)])
@@ -34,7 +38,8 @@ def working(monkeypatch):
     monkeypatch.setattr(check_setup, "CAMERA_WAIT_S", 5)
 
 
-def run_check(capsys):
+def run_check(capsys, *args):
+    sys.argv = ["check_setup", *args]
     with pytest.raises(SystemExit) as e:
         check_setup.main()
     return e.value.code, capsys.readouterr().out
@@ -71,6 +76,36 @@ def test_camera_without_pictures_is_not_ok(working, monkeypatch, capsys, frames,
 def test_missing_picture_is_explained(working, monkeypatch, capsys):
     monkeypatch.setattr(check_setup.cv2, "imread", lambda path: None)
     assert "deploy/to_pi.sh" in run_check(capsys)[1]
+
+
+class Running:
+    """What check_running() sees: whether state.json is being written, and what it says."""
+
+    def __init__(self, monkeypatch, tmp_path, writing, **state):
+        shared = SharedFiles(tmp_path, tmp_path)
+        shared.write_state(DetectorState(**state))
+        monkeypatch.setattr(shared, "detector_is_running", lambda: writing)
+        monkeypatch.setattr(check_setup, "load_settings", lambda: SimpleNamespace(shared_files=lambda: shared))
+        monkeypatch.setattr(check_setup, "START_WAIT_S", 0)
+        monkeypatch.setattr(check_setup.time, "sleep", lambda seconds: None)
+
+
+def test_running_detector_is_ok(working, monkeypatch, tmp_path, capsys):
+    Running(monkeypatch, tmp_path, writing=True, cpu_temp_c=52.4)
+    sys.argv = ["check_setup", "--running"]
+    check_setup.main()
+    assert "OK      running: the detector is watching, CPU 52 °C" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("writing, camera_ok, words", [
+    (False, True, "isn't watching"),  # the state is fresh, but only left from before a restart
+    (True, False, "camera is lost"),
+])
+def test_detector_that_does_not_watch_is_not_ok(working, monkeypatch, tmp_path, writing, camera_ok, words):
+    Running(monkeypatch, tmp_path, writing=writing, camera_ok=camera_ok)
+    sys.argv = ["check_setup", "--running"]
+    with pytest.raises(SystemExit, match=words):
+        check_setup.main()
 
 
 # copying to the Pi -----------------------------------------------------------
@@ -135,14 +170,99 @@ def test_says_what_is_missing_before_copying_anything(mac):
     assert to_pi().returncode == 2
 
 
-def test_install_refuses_the_wrong_computer(tmp_path):
-    uname = tmp_path / "uname"
-    uname.write_text("#!/bin/sh\necho Darwin arm64\n")
-    uname.chmod(0o755)
-    done = subprocess.run(["bash", str(PROJECT_DIR / "deploy/install.sh")], capture_output=True, text=True, check=False,
-                          env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+# installing on the Pi --------------------------------------------------------
+
+@pytest.fixture
+def pi(tmp_path):
+    """Runs install.sh with stand-ins for the Pi's commands. They write down what they were asked."""
+    project = tmp_path / "fire-hazard"
+    shutil.copytree(PROJECT_DIR / "deploy", project / "deploy")
+    (project / "secrets.toml").write_text("")
+    log = tmp_path / "log"
+    commands = {
+        "uname": "[ $1 = -s ] && echo Linux || echo aarch64",
+        "df": "echo Avail; echo 40000000",
+        "uv": f"echo uv $1 >> '{log}'; [ ! -e fail-$1 ]",
+        "loginctl": f"[ $1 = show-user ] && echo no || echo loginctl $1 >> '{log}'",
+        "systemctl": f"""echo systemctl ${{@/--*/}} >> '{log}'
+case "$*" in *is-enabled*) [ ! -e switched-off ] ;; *is-active*) [ ! -e keeps-stopping ] ;; esac""",
+        "python": "exit 0",
+    }
+    for name, script in commands.items():
+        path = tmp_path / "bin" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"#!/bin/bash\n{script}\n")
+        path.chmod(0o755)
+    venv_python = project / ".venv/bin/python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text(f"#!/bin/bash\necho check $3 >> '{log}'\n[ ! -e fail-check ]\n")
+    venv_python.chmod(0o755)
+    (project / ".venv/pyvenv.cfg").write_text("include-system-site-packages = true\n")
+
+    def install(*markers):
+        for marker in ("fail-sync", "fail-check", "switched-off", "keeps-stopping"):
+            (project / marker).unlink(missing_ok=True)
+        for marker in markers:
+            (project / marker).touch()
+        log.write_text("")
+        env = {"HOME": str(tmp_path), "PI_PYTHON": str(tmp_path / "bin/python"),
+               "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
+        done = subprocess.run(["bash", str(project / "deploy/install.sh")], env=env, capture_output=True, text=True,
+                              timeout=60, check=False)
+        return done, [" ".join(line.split()) for line in log.read_text().splitlines()]
+
+    return SimpleNamespace(install=install, project=project, units=tmp_path / ".config/systemd/user", bin=tmp_path / "bin")
+
+
+BOTH = "fire-detector fire-notifier"
+
+
+def test_first_install_switches_the_services_on(pi):
+    done, log = pi.install()
+    assert done.returncode == 0, done.stderr
+    assert log == ["uv sync", "loginctl enable-linger", "systemctl daemon-reload", f"systemctl enable {BOTH}",
+                   f"systemctl stop {BOTH}", "check", f"systemctl is-enabled {BOTH}", f"systemctl start {BOTH}",
+                   "check --running", "systemctl is-active fire-detector", "systemctl is-active fire-notifier"]
+    for name in BOTH.split():
+        unit = (pi.units / f"{name}.service").read_text()
+        assert f'ExecStart="{pi.project}/.venv/bin/python" -m fire_hazard_cnn.{name.removeprefix("fire-")}\n' in unit
+        assert "Restart=always" in unit
+        assert "@" not in unit
+
+
+def test_services_you_switched_off_stay_off(pi):
+    pi.install()
+    done, log = pi.install("switched-off")
+    assert done.returncode == 0
+    assert not [line for line in log if " enable " in line or " start " in line]
+    assert "stay off" in done.stdout
+
+
+def test_a_failed_check_still_starts_the_alarm(pi):
+    done, log = pi.install("fail-check")
+    assert done.returncode == 1
+    assert f"systemctl start {BOTH}" in log
+
+
+def test_a_program_that_keeps_stopping_is_not_ok(pi):
+    done, _ = pi.install("keeps-stopping")
+    assert done.returncode == 1
+    assert "NOT OK  fire-notifier keeps stopping" in done.stdout
+
+
+def test_a_failed_download_leaves_the_running_alarm_alone(pi):
+    pi.install()
+    done, log = pi.install("fail-sync")
+    assert done.returncode != 0
+    assert log == ["uv sync"]
+
+
+def test_install_refuses_the_wrong_computer(pi):
+    (pi.bin / "uname").write_text("#!/bin/sh\necho Darwin arm64\n")
+    done, log = pi.install()
     assert done.returncode == 1
     assert "Raspberry Pi" in done.stderr
+    assert log == []
 
 
 def test_pi_and_mac_check_the_same_pictures():

@@ -1,0 +1,15 @@
+# Runs the notifier on the Pi. deploy/install.sh fills in the folder and installs this.
+[Unit]
+Description=Fire notifier: sends alarms to Telegram
+# Never give up, however often it fails
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@FOLDER@
+ExecStart="@FOLDER@/.venv/bin/python" -m fire_hazard_cnn.notifier
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

@@ -1027,9 +1027,9 @@ def test_detector_that_stops_during_an_alarm_says_so(world, server):
     assert "alarm was on when it stopped" in server.texts()[1]
 
 
-def test_detector_gets_a_minute_to_start(world, server):
+def test_detector_gets_two_minutes_to_start(world, server):
     world.state = None
-    world.run(60)
+    world.run(120)
     assert server.received == []
     world.run(2)
     assert "detector isn't running" in server.texts()[0]

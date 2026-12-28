@@ -18,3 +18,6 @@ runs/
 
 # Secrets: the Telegram bot token. secrets.example.toml is the empty copy that is in git
 secrets.toml
+
+# macOS folder settings
+.DS_Store

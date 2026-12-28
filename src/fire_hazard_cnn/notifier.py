@@ -52,7 +52,7 @@ UPDATE_EVERY_S = 60.0
 # After a restart the detector needs a moment before it sees the fire again. Without
 # this wait, that moment would look like an all-clear.
 ALL_CLEAR_AFTER_S = 5.0
-STARTUP_S = 60.0  # how long the detector may take to start before we call it stopped
+STARTUP_S = 120.0  # how long the detector may take to start before we call it stopped. A Pi that boots is slow
 TROUBLE_AFTER_S = 10.0  # camera or heat trouble shorter than this isn't worth a message
 FINE_AFTER_S = 10.0  # and it must be over for this long before we say so
 HOT_C = 80.0  # the Pi slows itself down from here
