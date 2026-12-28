@@ -288,6 +288,18 @@ class SharedFiles:
         """False if the program that writes this status has stopped, or never started."""
         return status is not None and self._is_recent(status.updated_mono, max_age_s)
 
+    def detector_is_running(self, sleep: Callable[[float], None] = time.sleep) -> bool:
+        """True if something keeps writing state.json. Two detectors would overwrite each other.
+
+        A state that is only recent isn't enough: it may be left from the last run.
+        """
+        before = self.read_state()
+        if not self.is_fresh(before):
+            return False
+        sleep(2.5)  # it is written every second
+        after = self.read_state()
+        return after is not None and after.updated_mono != before.updated_mono
+
     def _write_status(self, path: Path, status: _Status) -> None:
         stamped = replace(status, updated_at=self._clock(), updated_mono=self._monotonic())
         _write_file(path, _encode(stamped).encode(), durable=False)

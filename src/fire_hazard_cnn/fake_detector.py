@@ -168,19 +168,6 @@ class FakeDetector:
         ))
 
 
-def another_detector_runs(shared: SharedFiles, sleep: Callable[[float], None] = time.sleep) -> bool:
-    """True if something else keeps writing state.json here.
-
-    A state that is only recent isn't enough: it may be left from our last run.
-    """
-    before = shared.read_state()
-    if not shared.is_fresh(before):
-        return False
-    sleep(2.5 * TICK_S)
-    after = shared.read_state()
-    return after is not None and after.updated_mono != before.updated_mono
-
-
 # --------------------------------------------------------------------------- command line
 
 def main() -> None:
@@ -191,7 +178,7 @@ def main() -> None:
     args = parser.parse_args()
 
     shared = SharedFiles(args.data_dir, args.live_dir)
-    if another_detector_runs(shared):
+    if shared.detector_is_running():
         raise SystemExit(f"Another detector is already writing to {args.live_dir}. Stop it first.")
 
     print(f"alarms: {shared.alarms_dir}\nstate:  {shared.state_path}")

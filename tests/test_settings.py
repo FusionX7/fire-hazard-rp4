@@ -12,10 +12,12 @@ TOKEN = "123456789:" + "FAKE-token_for_tests" * 2
 GOOD = """
 [camera]
 name = "Kitchen"
+source = "0"
 [detector]
 model = "models/best.tflite"
 fire_confidence = 0.25
 smoke_confidence = 0.4
+frames_per_second = 4
 [paths]
 data_dir = "saved"
 live_dir = "/tmp/live"
@@ -48,6 +50,7 @@ def test_every_setting_loads(settings_file):
     s = load_settings(path)
 
     assert (s.camera_name, s.fire_confidence, s.smoke_confidence) == ("Kitchen", 0.25, 0.4)
+    assert (s.camera_source, s.frames_per_second) == ("0", 4.0)
     assert s.model_path == path.parent / "models/best.tflite"  # from the file's folder, wherever you run it
     assert s.data_dir == path.parent / "saved"
     assert s.live_dir == Path("/tmp/live")
@@ -73,6 +76,10 @@ def test_live_folder_is_in_memory_on_the_pi(settings_file, monkeypatch, tmp_path
     ("fire_confidence = 0.25", "fire_confidence = true", "fire_confidence"),
     ("fire_confidence = 0.25", "fire_confidence = nan", "fire_confidence"),
     ("fire_confidence = 0.25", "", "fire_confidence in [detector] is missing"),
+    ("frames_per_second = 4", "frames_per_second = 0", "frames_per_second"),
+    ("frames_per_second = 4", "frames_per_second = 200", "frames_per_second"),
+    ("frames_per_second = 4", "frames_per_second = true", "frames_per_second"),
+    ('source = "0"', "source = 0", "source"),
     ('name = "Kitchen"', 'name = " "', "name"),
     ('data_dir = "saved"', 'data_dir = ""', "data_dir"),
     ('live_dir = "/tmp/live"', 'livedir = "/tmp/live"', "livedir"),
@@ -89,7 +96,7 @@ def test_mistakes_say_what_to_fix(settings_file, old, new, mentions):
 
 def test_missing_section_and_missing_file(settings_file, tmp_path):
     with pytest.raises(SettingsError, match=r"\[camera\] is missing"):
-        load_settings(settings_file(GOOD.replace('[camera]\nname = "Kitchen"', "")))
+        load_settings(settings_file(GOOD.replace('[camera]\nname = "Kitchen"\nsource = "0"', "")))
     with pytest.raises(SettingsError, match="doesn't exist"):
         load_settings(tmp_path / "nothing.toml")
 

@@ -12,7 +12,7 @@ import pytest
 
 from fire_hazard_cnn import fake_detector
 from fire_hazard_cnn.contract import SharedFiles
-from fire_hazard_cnn.fake_detector import CASES, FakeDetector, another_detector_runs
+from fire_hazard_cnn.fake_detector import CASES, FakeDetector
 
 
 @dataclass
@@ -148,12 +148,12 @@ def test_killed_really_dies_and_leaves_the_alarm_on(tmp_path):
 
 
 def test_refuses_to_run_beside_another_detector(player):
-    assert not another_detector_runs(player.shared, sleep=lambda s: None)  # nothing there yet
+    assert not player.shared.detector_is_running(sleep=lambda s: None)  # nothing there yet
     player.play("alarm")
 
     def other_one_writes(seconds):
         player.now += seconds
         player.shared.write_state(player.moments[-1].state)
 
-    assert another_detector_runs(player.shared, sleep=other_one_writes)
-    assert not another_detector_runs(player.shared, sleep=lambda s: None)  # only left from our last run
+    assert player.shared.detector_is_running(sleep=other_one_writes)
+    assert not player.shared.detector_is_running(sleep=lambda s: None)  # only left from our last run

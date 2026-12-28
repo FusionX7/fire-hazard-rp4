@@ -43,9 +43,11 @@ class SettingsError(ValueError):
 @dataclass(frozen=True)
 class Settings:
     camera_name: str
+    camera_source: str
     model_path: Path
     fire_confidence: float
     smoke_confidence: float
+    frames_per_second: float
     data_dir: Path
     live_dir: Path
 
@@ -89,6 +91,12 @@ class _Table:
             raise self.error(key, f"must be a number between 0 and 1, got {value!r}")
         return float(value)
 
+    def frame_rate(self, key: str) -> float:
+        value = self.take(key)
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 1 <= value <= 30:
+            raise self.error(key, f"must be a number from 1 to 30, got {value!r}")
+        return float(value)
+
     def folder(self, key: str, default: Path | None = None) -> Path:
         if default is not None and key not in self._values:
             return default
@@ -119,9 +127,11 @@ def load_settings(path: Path = SETTINGS_PATH) -> Settings:
     in_memory = MEMORY_DIR / "fire-hazard"
     settings = Settings(
         camera_name=camera.text("name"),
+        camera_source=camera.text("source"),
         model_path=detector.folder("model"),
         fire_confidence=detector.confidence("fire_confidence"),
         smoke_confidence=detector.confidence("smoke_confidence"),
+        frames_per_second=detector.frame_rate("frames_per_second"),
         data_dir=paths.folder("data_dir"),
         live_dir=paths.folder("live_dir", in_memory if MEMORY_DIR.is_dir() else path.parent / "runs/detector/live"),
     )
@@ -163,9 +173,11 @@ def main() -> None:
     else:
         print("settings.toml  OK")
         print(f"  camera name       {settings.camera_name}")
+        print(f"  camera source     {settings.camera_source}")
         print(f"  model             {settings.model_path}{'' if settings.model_path.exists() else '  (NOT FOUND)'}")
         print(f"  fire confidence   {settings.fire_confidence}")
         print(f"  smoke confidence  {settings.smoke_confidence}")
+        print(f"  frames a second   {settings.frames_per_second:g}")
         print(f"  data folder       {settings.data_dir}")
         print(f"  live folder       {settings.live_dir}")
     try:

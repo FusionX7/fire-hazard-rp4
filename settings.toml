@@ -4,11 +4,15 @@
 
 [camera]
 name = "Home camera"  # shown in alarm messages
+# picam is the camera on the Pi's ribbon cable. A USB camera is a number in quotes, such as "0".
+# On the Mac, use the detector's --source 0 instead of changing this.
+source = "picam"
 
 [detector]
 model = "runs/yolo26n_dfire_int8/weights/best_int8.tflite"
 fire_confidence = 0.30   # ignore boxes below this. Y1 in the tracker decides between 0.25 and 0.30
 smoke_confidence = 0.30
+frames_per_second = 5    # how many pictures to check
 
 [paths]
 data_dir = "runs/detector/data"  # alarms, photos and labels. Must survive a restart
