@@ -10,7 +10,7 @@ source = "picam"
 
 [detector]
 model = "runs/yolo26n_dfire_int8/weights/best_int8.tflite"
-fire_confidence = 0.30   # ignore boxes below this. Y1 in the tracker decides between 0.25 and 0.30
+fire_confidence = 0.25   # ignore boxes below this. 0.25 finds more small fires than 0.30 (checked on 29 Dec 2026)
 smoke_confidence = 0.30
 frames_per_second = 5    # how many pictures to check
 
