@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from fire_hazard_cnn import settings as module
-from fire_hazard_cnn.settings import PROJECT_DIR, SettingsError, load_secrets, load_settings
+from fire_hazard_cnn.settings import PROJECT_DIR, Pin, Pins, SettingsError, load_pins, load_secrets, load_settings
 
 TOKEN = "123456789:" + "FAKE-token_for_tests" * 2
 
@@ -161,7 +161,74 @@ def test_check_command_never_prints_the_token(secrets_file, monkeypatch, capsys)
     assert TOKEN[:20] not in out.out + out.err
 
 
+# .env ------------------------------------------------------------------------
+
+@pytest.fixture
+def pins(tmp_path):
+    def load(text="", **environ):
+        (tmp_path / ".env").write_text(text)
+        return load_pins(tmp_path / ".env", environ)
+    return load
+
+
+def test_pins_load(pins):
+    assert pins("""
+# a comment
+SIREN_GPIO_PIN=17          # position 11
+export WATER_GPIO_PIN = "5"
+WATER_GPIO_ACTIVE='LOW'
+SOMETHING_ELSE=left alone
+""") == Pins(siren=Pin(17, active_high=True), water=Pin(5, active_high=False))
+
+
+def test_without_pins_nothing_is_connected(pins, tmp_path):
+    nothing = Pins(siren=None, water=None)
+    assert load_pins(tmp_path / "not there", {}) == nothing
+    assert pins("SIREN_GPIO_PIN=\nWATER_GPIO_PIN=") == nothing
+    assert load_pins(PROJECT_DIR / ".env.example", {}) == nothing
+
+
+def test_the_environment_wins(pins):
+    assert pins("SIREN_GPIO_PIN=17", SIREN_GPIO_PIN="22").siren.number == 22
+    assert pins("SIREN_GPIO_PIN=17", SIREN_GPIO_PIN="").siren is None
+
+
+@pytest.mark.parametrize("active, allowed", [
+    ("high", {9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}),
+    ("low", {2, 3, 4, 5, 6, 7, 8}),
+])
+def test_only_pins_that_are_off_while_the_pi_starts(pins, active, allowed):
+    """Any other pin would open the water at every start, before a program can stop it."""
+    accepted = set()
+    for number in range(-1, 60):
+        try:
+            assert pins(f"WATER_GPIO_PIN={number}\nWATER_GPIO_ACTIVE={active}").water.number == number
+            accepted.add(number)
+        except SettingsError as e:
+            assert "while the Pi starts" in str(e)
+    assert accepted == allowed
+
+
+@pytest.mark.parametrize("text, mentions", [
+    ("SIREN_GPIO_PIN=seventeen", "'seventeen'"),
+    ("SIREN_GPIO_PIN=17.0", "SIREN_GPIO_PIN"),
+    ("SIREN_GPIO_PIN=\u00b2", "SIREN_GPIO_PIN"),  # a small 2, which Python also calls a digit
+    ("SIREN_GPIO_PIN=17\nSIREN_GPIO_ACTIVE=yes", "must be high or low"),
+    ("SIREN_PIN=17", "SIREN_PIN is not a setting"),
+    ("SIREN_GPIO_PIN 17", "line 1"),
+    ("SIREN_GPIO_PIN=17\nWATER_GPIO_PIN=17", "both on GPIO 17"),
+])
+def test_mistakes_in_env_are_explained(pins, text, mentions):
+    with pytest.raises(SettingsError) as e:
+        pins(text)
+    assert mentions in str(e.value)
+
+
 # git -------------------------------------------------------------------------
+
+def test_git_ignores_the_pins_of_this_computer():
+    assert ".env" in (PROJECT_DIR / ".gitignore").read_text().splitlines()
+
 
 def test_git_ignores_the_secrets_and_the_example_is_empty():
     assert "secrets.toml" in (PROJECT_DIR / ".gitignore").read_text().splitlines()

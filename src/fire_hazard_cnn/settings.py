@@ -1,11 +1,12 @@
-"""Loads settings.toml (in git) and secrets.toml (never in git).
+"""Loads settings.toml (in git), secrets.toml (never in git) and .env (the GPIO pins, not in git).
 
     settings = load_settings()
     settings.fire_confidence
 
     secrets = load_secrets()   # only the notifier needs this
+    pins = load_pins()         # only the siren and the water need this
 
-Both files are in the project folder. Check them with:
+The files are in the project folder. Check them with:
 
     uv run python -m fire_hazard_cnn.settings
 """
@@ -13,8 +14,10 @@ Both files are in the project folder. Check them with:
 from __future__ import annotations
 
 import logging
+import os
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,12 +29,19 @@ log = logging.getLogger(__name__)
 PROJECT_DIR = Path(__file__).resolve().parents[2]
 SETTINGS_PATH = PROJECT_DIR / "settings.toml"
 SECRETS_PATH = PROJECT_DIR / "secrets.toml"
+ENV_PATH = PROJECT_DIR / ".env"
 
 # Where the fake detector writes, far from the real one.
 FAKE_DATA_DIR = PROJECT_DIR / "runs/fake/data"
 FAKE_LIVE_DIR = PROJECT_DIR / "runs/fake/live"
 
 MEMORY_DIR = Path("/dev/shm")  # a folder kept in memory. Linux has it, macOS doesn't
+
+# While a Pi starts, before any program runs, it holds each GPIO pin high or low. A
+# device must be off then, so which pins it can use depends on how it switches on.
+# GPIO 0 and 1 are for add-on boards, and 14 and 15 for the serial port.
+PINS_ON_AT_HIGH = frozenset(range(9, 28)) - {14, 15}
+PINS_ON_AT_LOW = frozenset(range(2, 9))
 
 _TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{30,}")
 
@@ -59,6 +69,20 @@ class Settings:
 class Secrets:
     bot_token: str = field(repr=False)  # so that printing or logging this object can't leak it
     allowed_user_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Pin:
+    number: int  # GPIO number (BCM), not the position on the header
+    active_high: bool  # whether the device switches on at high, or at low
+
+
+@dataclass(frozen=True)
+class Pins:
+    """None for a device that isn't connected."""
+
+    siren: Pin | None
+    water: Pin | None
 
 
 # --------------------------------------------------------------------------- reading and checking
@@ -160,6 +184,55 @@ def load_secrets(path: Path = SECRETS_PATH) -> Secrets:
     return Secrets(bot_token=token, allowed_user_ids=tuple(ids))
 
 
+def _read_env(path: Path) -> dict[str, str]:
+    """The NAME=value lines of a .env file. No file is the same as an empty one."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    values = {}
+    for number, line in enumerate(lines, 1):
+        line = line.split("#")[0].strip().removeprefix("export ")
+        if not line:
+            continue
+        name, equals, value = line.partition("=")
+        if not equals:
+            raise SettingsError(f"{path.name}: line {number} isn't NAME=value")
+        values[name.strip()] = value.strip().strip("\"'")
+    return values
+
+
+def _pin(values: Mapping[str, str], device: str) -> Pin | None:
+    name = f"{device}_GPIO_PIN"
+    number, active = values.get(name, ""), values.get(f"{device}_GPIO_ACTIVE", "") or "high"
+    if active.lower() not in ("high", "low"):
+        raise SettingsError(f".env: {device}_GPIO_ACTIVE must be high or low, got {active!r}")
+    if not number:
+        return None
+    active_high = active.lower() == "high"
+    allowed = PINS_ON_AT_HIGH if active_high else PINS_ON_AT_LOW
+    if not number.isascii() or not number.isdigit() or int(number) not in allowed:
+        raise SettingsError(f".env: {name} is {number!r}, but a device that switches on at {active.lower()} needs one "
+                            f"of {', '.join(map(str, sorted(allowed)))}. With any other pin it could switch on while "
+                            "the Pi starts")
+    return Pin(int(number), active_high)
+
+
+def load_pins(path: Path = ENV_PATH, environ: Mapping[str, str] = os.environ) -> Pins:
+    """From .env, unless the program was started with the same names set, which then win."""
+    known = {f"{device}_GPIO_{part}" for device in ("SIREN", "WATER") for part in ("PIN", "ACTIVE")}
+    values = _read_env(path)
+    # Without this, a typing mistake would quietly give a siren that only pretends.
+    unknown = [name for name in values if name.startswith(("SIREN", "WATER")) and name not in known]
+    if unknown:
+        raise SettingsError(f".env: {', '.join(unknown)} is not a setting. Is it a typing mistake?")
+    values |= {name: environ[name] for name in known if name in environ}
+    pins = Pins(siren=_pin(values, "SIREN"), water=_pin(values, "WATER"))
+    if pins.siren and pins.water and pins.siren.number == pins.water.number:
+        raise SettingsError(f".env: the siren and the water are both on GPIO {pins.siren.number}")
+    return pins
+
+
 # --------------------------------------------------------------------------- checking by hand
 
 def main() -> None:
@@ -189,6 +262,16 @@ def main() -> None:
         print("secrets.toml   OK")
         print("  bot token         set (not shown)")
         print(f"  allowed user IDs  {len(secrets.allowed_user_ids)}")
+    try:
+        pins = load_pins()
+    except SettingsError as e:
+        failed = True
+        print(f".env           NOT OK: {e}")
+    else:
+        print(f".env           {'OK' if ENV_PATH.exists() else 'not there, so the siren and the water only pretend'}")
+        for name, pin in (("siren", pins.siren), ("water", pins.water)):
+            where = f"GPIO {pin.number}, on at {'high' if pin.active_high else 'low'}" if pin else "no pin, only pretends"
+            print(f"  {name:16}  {where}")
     raise SystemExit(1 if failed else 0)
 
 

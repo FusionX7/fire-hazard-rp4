@@ -1,0 +1,21 @@
+# Runs the water program on the Pi. Not installed yet: that comes with the real
+# valve (W5 in the tracker), when deploy/install.sh gets it too.
+[Unit]
+Description=Fire water: opens the valve when a person asks
+# Never give up, however often it fails: starting it closes the valve
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@FOLDER@
+ExecStart="@FOLDER@/.venv/bin/python" -m fire_hazard_cnn.water
+# The program says ten times a second that it still works. If it stops saying so,
+# it hangs, and is killed and started again
+Type=notify
+WatchdogSec=3
+WatchdogSignal=SIGKILL
+Restart=always
+RestartSec=1
+TimeoutStopSec=3
+
+[Install]
+WantedBy=default.target

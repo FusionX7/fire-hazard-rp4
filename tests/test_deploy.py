@@ -13,7 +13,7 @@ import pytest
 from fire_hazard_cnn import check_setup
 from fire_hazard_cnn.alarm import Detection
 from fire_hazard_cnn.contract import DetectorState, SharedFiles
-from fire_hazard_cnn.settings import PROJECT_DIR
+from fire_hazard_cnn.settings import PROJECT_DIR, Pin, Pins
 
 PICTURE = np.zeros((720, 1280, 3), np.uint8)
 
@@ -31,6 +31,7 @@ def working(monkeypatch):
     monkeypatch.setattr(check_setup, "check_settings", lambda: "fine")
     monkeypatch.setitem(check_setup.CHECKS, "settings", lambda: "fine")
     monkeypatch.setitem(check_setup.CHECKS, "folders", lambda: "fine")
+    monkeypatch.setitem(check_setup.CHECKS, "pins", lambda: "fine")
     monkeypatch.setitem(check_setup.CHECKS, "telegram", lambda: "@test_bot")
     monkeypatch.setattr(check_setup, "Model", model)
     monkeypatch.setattr(check_setup.cv2, "imread", lambda path: PICTURE)
@@ -76,6 +77,21 @@ def test_camera_without_pictures_is_not_ok(working, monkeypatch, capsys, frames,
 def test_missing_picture_is_explained(working, monkeypatch, capsys):
     monkeypatch.setattr(check_setup.cv2, "imread", lambda path: None)
     assert "deploy/to_pi.sh" in run_check(capsys)[1]
+
+
+@pytest.mark.parametrize("pin, installed, words", [
+    (None, False, "siren only pretends, water only pretends"),
+    (Pin(17, True), True, "siren on GPIO 17, water only pretends"),
+    (Pin(17, True), False, None),
+])
+def test_pins_need_the_gpio_software(monkeypatch, pin, installed, words):
+    monkeypatch.setattr(check_setup, "load_pins", lambda: Pins(siren=pin, water=None))
+    monkeypatch.setattr(check_setup.importlib.util, "find_spec", lambda name: object() if installed else None)
+    if words:
+        assert check_setup.check_pins() == words
+    else:
+        with pytest.raises(check_setup.CheckFailed, match="apt install"):
+            check_setup.check_pins()
 
 
 class Running:
@@ -158,6 +174,15 @@ def test_copies_what_the_pi_needs_and_nothing_else(mac):
     assert (pi / "fire-hazard/runs/detector/data/labels.jsonl").read_text() == "from the Pi"
     assert (pi / "ran").read_text() == "installed\n"
     assert (pi / "asked").read_text() == "someone@pi\n"  # one connection, so one password
+
+
+def test_copies_the_pins_when_there_are_any(mac):
+    project, pi, to_pi = mac
+    assert to_pi("someone@pi").returncode == 0
+    assert not (pi / "fire-hazard/.env").exists()
+    (project / ".env").write_text("SIREN_GPIO_PIN=17")
+    assert to_pi("someone@pi").returncode == 0
+    assert (pi / "fire-hazard/.env").read_text() == "SIREN_GPIO_PIN=17"
 
 
 def test_says_what_is_missing_before_copying_anything(mac):

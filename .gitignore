@@ -21,3 +21,8 @@ secrets.toml
 
 # macOS folder settings
 .DS_Store
+
+# This computer's GPIO pins. .env.example is the empty copy that is in git
+.env
+# Left behind by the Pi's GPIO library
+.lgd-*

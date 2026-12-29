@@ -3,8 +3,8 @@
     uv run python -m fire_hazard_cnn.siren          # follow the real detector
     uv run python -m fire_hazard_cnn.siren --fake   # follow the fake one
 
-There is no real siren yet, only one that writes what it would do. To switch it
-from another terminal, as Home and Telegram will:
+It switches the GPIO pin that .env names. Without one, or on a Mac, it only writes
+what it would do. To switch it from another terminal, as Home and Telegram will:
 
     uv run python -m fire_hazard_cnn.siren --fake --send off
 
@@ -29,10 +29,10 @@ import signal
 import sys
 import time
 from collections.abc import Callable
-from typing import Protocol
 
 from fire_hazard_cnn.contract import Request, SharedFiles, SirenStatus
-from fire_hazard_cnn.settings import FAKE_DATA_DIR, FAKE_LIVE_DIR, SettingsError, load_settings
+from fire_hazard_cnn.gpio import Output, open_output
+from fire_hazard_cnn.settings import FAKE_DATA_DIR, FAKE_LIVE_DIR, SettingsError, load_pins, load_settings
 
 log = logging.getLogger(__name__)
 
@@ -42,39 +42,18 @@ REPORT_EVERY_S = 1.0
 ALL_CLEAR_AFTER_S = 5.0
 
 
-class Speaker(Protocol):
-    def sound(self, on: bool) -> None:
-        """Called several times a second with what should be heard now.
-
-        So a speaker that stopped by itself gets started again. Raises an error if it can't.
-        """
-
-
-class SimulatedSpeaker:
-    """Makes no sound, but says what a real one would do."""
-
-    def __init__(self, say: Callable[[str], None] = log.warning) -> None:
-        self.is_on = False
-        self._say = say
-
-    def sound(self, on: bool) -> None:
-        if on != self.is_on:
-            self.is_on = on
-            self._say("🔊 SIREN ON (simulated)" if on else "🔇 siren off (simulated)")
-
-
 class Siren:
-    def __init__(self, shared: SharedFiles, speaker: Speaker,
+    def __init__(self, shared: SharedFiles, output: Output,
                  monotonic: Callable[[], float] = time.monotonic) -> None:
         self._shared = shared
-        self._speaker = speaker
+        self._output = output
         self._monotonic = monotonic
         self._alarm_id: str | None = None  # the alarm going on now
         self._fire_seen = False  # in this alarm, not only smoke
         self._silenced = False  # this alarm
         self._by_hand = False
         self._no_alarm_since: float | None = None
-        self._speaker_problem = ""
+        self._output_problem = ""
         self._reported: tuple | None = None
         self._reported_at = float("-inf")
 
@@ -129,13 +108,13 @@ class Siren:
     def _sound_and_report(self) -> None:
         on, reason = self._wanted()
         try:
-            self._speaker.sound(on)
-            sounding, self._speaker_problem = on, ""
+            self._output.set(on)  # every time, in case something else switched it
+            sounding, self._output_problem = on, ""
         except Exception as e:  # keep trying: this runs again in a moment
             sounding = False
-            if str(e) != self._speaker_problem:
+            if str(e) != self._output_problem:
                 log.exception("the siren doesn't work")
-                self._speaker_problem = str(e)
+                self._output_problem = str(e)
 
         now = self._monotonic()
         if (sounding, reason) == self._reported and now - self._reported_at < REPORT_EVERY_S:
@@ -148,7 +127,7 @@ class Siren:
 
     def close(self) -> None:
         """Nobody can silence a siren whose program has stopped, so it stops too."""
-        self._speaker.sound(False)
+        self._output.close()
 
 
 def main() -> None:
@@ -176,7 +155,11 @@ def main() -> None:
         raise SystemExit("The siren program is already running, or stopped a moment ago. Try again in 3 seconds.")
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    siren = Siren(shared, SimulatedSpeaker())
+    try:
+        output = open_output("siren", load_pins().siren)
+    except (SettingsError, OSError) as e:
+        raise SystemExit(str(e)) from None
+    siren = Siren(shared, output)
     log.info("following %s", shared.state_path)
     try:
         while True:

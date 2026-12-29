@@ -10,6 +10,7 @@ sends no messages and raises no alarm.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import statistics
 import tempfile
 import time
@@ -19,7 +20,7 @@ from contextlib import closing
 import cv2
 
 from fire_hazard_cnn.detector import Model, cpu_temperature
-from fire_hazard_cnn.settings import PROJECT_DIR, load_secrets, load_settings
+from fire_hazard_cnn.settings import PROJECT_DIR, load_pins, load_secrets, load_settings
 from fire_hazard_cnn.telegram import Telegram
 from fire_hazard_cnn.video import iter_live
 
@@ -42,6 +43,15 @@ class CheckFailed(Exception):
 def check_settings() -> str:
     settings, secrets = load_settings(), load_secrets()
     return f"camera {settings.camera_name!r}, {len(secrets.allowed_user_ids)} Telegram user(s)"
+
+
+def check_pins() -> str:
+    """Doesn't switch anything, or this would sound the siren and open the water."""
+    pins = load_pins()
+    if (pins.siren or pins.water) and importlib.util.find_spec("gpiozero") is None:
+        raise CheckFailed("the GPIO software is missing. Run: sudo apt install -y python3-gpiozero python3-lgpio")
+    return ", ".join(f"{name} on GPIO {pin.number}" if pin else f"{name} only pretends"
+                     for name, pin in (("siren", pins.siren), ("water", pins.water)))
 
 
 def check_folders() -> str:
@@ -87,6 +97,7 @@ def check_telegram() -> str:
 
 CHECKS: dict[str, Callable[[], str]] = {
     "settings": check_settings,
+    "pins": check_pins,
     "folders": check_folders,
     "model": check_model,
     "camera": check_camera,

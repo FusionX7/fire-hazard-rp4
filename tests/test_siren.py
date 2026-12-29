@@ -9,7 +9,8 @@ import pytest
 
 from fire_hazard_cnn.contract import DetectorState, SharedFiles
 from fire_hazard_cnn.fake_detector import CASES, FakeDetector
-from fire_hazard_cnn.siren import STEP_S, SimulatedSpeaker, Siren
+from fire_hazard_cnn.gpio import SimulatedOutput
+from fire_hazard_cnn.siren import STEP_S, Siren
 
 FINE = DetectorState()
 
@@ -24,14 +25,14 @@ class World:
     def __init__(self, folder):
         self.now = 1000.0
         self.state = FINE  # what the detector reports. None when it isn't running
-        self.heard = []  # what the speaker did
+        self.heard = []  # what the output did
         self.shared = SharedFiles(folder / "data", folder / "live", clock=lambda: 1.8e9 + self.now,
                                   monotonic=lambda: self.now)
         self.start()
 
     def start(self):
-        self.speaker = SimulatedSpeaker(say=self.heard.append)
-        self.siren = Siren(self.shared, self.speaker, monotonic=lambda: self.now)
+        self.output = SimulatedOutput("siren", say=self.heard.append)
+        self.siren = Siren(self.shared, self.output, monotonic=lambda: self.now)
 
     def run(self, seconds):
         """Returns whether it sounded at the end, and checks that the shared file says the same."""
@@ -42,9 +43,9 @@ class World:
             self.now += STEP_S
         status = self.shared.read_siren()
         assert self.shared.is_fresh(status, max_age_s=1.5)
-        assert status.sounding == self.speaker.is_on
+        assert status.sounding == self.output.is_on
         self.reason = status.reason
-        return self.speaker.is_on
+        return self.output.is_on
 
     def switch(self, on):
         self.shared.send_request("siren", on=on, by="Ann")
@@ -236,19 +237,19 @@ def test_old_requests_and_requests_for_the_water_are_left_alone(world):
 
 # when things break -----------------------------------------------------------
 
-def test_broken_speaker_is_tried_again_and_never_reported_as_sounding(world, monkeypatch, caplog):
-    works = world.speaker.sound
+def test_broken_output_is_tried_again_and_never_reported_as_sounding(world, monkeypatch, caplog):
+    works = world.output.set
 
     def broken(on):
         raise OSError("no such device")
 
-    monkeypatch.setattr(world.speaker, "sound", broken)
+    monkeypatch.setattr(world.output, "set", broken)
     world.state = alarm(1)
     world.run(30)
     status = world.shared.read_siren()
     assert (status.sounding, status.reason) == (False, "alarm")
     assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
-    monkeypatch.setattr(world.speaker, "sound", works)
+    monkeypatch.setattr(world.output, "set", works)
     assert world.run(1)
 
 
@@ -263,7 +264,7 @@ def test_full_disk_does_not_silence_it(world, monkeypatch):
         world.shared.write_state(world.state)
         world.siren.step()
         world.now += STEP_S
-    assert world.speaker.is_on
+    assert world.output.is_on
 
 
 # with the fake detector ------------------------------------------------------
@@ -277,7 +278,7 @@ def test_follows_the_fake_detector(world, case, sounded_s):
         for _ in range(4):
             world.siren.step()
             world.now += STEP_S
-        sounding.append(world.speaker.is_on)
+        sounding.append(world.output.is_on)
 
     fake = FakeDetector(world.shared, clock=lambda: 1.8e9 + world.now, monotonic=lambda: world.now,
                         sleep=one_second, say=lambda text: None)
@@ -292,6 +293,8 @@ PROGRAM = """
 import sys
 from pathlib import Path
 from fire_hazard_cnn import siren as s
+from fire_hazard_cnn.settings import Pins
+s.load_pins = lambda: Pins(siren=None, water=None)  # not the ones of this computer
 s.FAKE_DATA_DIR, s.FAKE_LIVE_DIR = Path({folder!r}) / "data", Path({folder!r}) / "live"
 sys.argv = ["siren", "--fake", *{args!r}]
 s.main()
@@ -328,5 +331,5 @@ def test_the_program_sounds_can_be_silenced_and_stops_the_siren_when_it_ends(tmp
     finally:
         program.kill()
     assert program.returncode == 0
-    assert err.count("SIREN ON") == 2
+    assert err.count("siren ON") == 2
     assert err.rstrip().endswith("siren off (simulated)")
