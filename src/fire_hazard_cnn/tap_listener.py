@@ -2,7 +2,8 @@
 
 Telegram holds each request open until something happens, so taps arrive at
 once. That wait would hold up the alarms, which is why it has its own thread.
-The thread only collects taps. The notifier acts on them.
+The thread only collects taps, and the notifier acts on them. The exception is
+``at_once``: "Stop water" can't wait until the notifier has finished sending a photo.
 """
 
 from __future__ import annotations
@@ -22,10 +23,12 @@ REFUSED_WAIT_S = 30.0
 
 
 class TapListener(threading.Thread):
-    def __init__(self, telegram: Telegram, sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(self, telegram: Telegram, sleep: Callable[[float], None] = time.sleep,
+                 at_once: Callable[[Tap], None] = lambda tap: None) -> None:
         super().__init__(name="tap-listener", daemon=True)
         self._telegram = telegram
         self._sleep = sleep
+        self._at_once = at_once  # runs in this thread, before the notifier gets the tap
         self.taps: Queue[Tap | BadToken] = Queue()  # call task_done() after acting on one
 
     def run(self) -> None:
@@ -50,6 +53,10 @@ class TapListener(threading.Thread):
                 self._sleep(REFUSED_WAIT_S)
                 continue
             for tap in taps:
+                try:
+                    self._at_once(tap)
+                except Exception:  # the notifier gets the tap as well, and tells people if it fails
+                    log.exception("couldn't act on a tap at once")
                 self.taps.put(tap)
             # Asking again tells Telegram to forget these taps, so first wait until
             # they are dealt with. If we crash before that, they come again.

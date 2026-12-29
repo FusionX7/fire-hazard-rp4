@@ -3,7 +3,7 @@
 There are three kinds, in the ``part`` column:
     text    the first message about an alarm. Never dropped
     photo   its photo, sent as a reply
-    notice  everything else: updates, all-clear, and warnings about the camera, detector or heat
+    notice  everything else: updates, all-clear, the water, and warnings about the camera, detector or heat
 
 Each notice has a topic, and a new one replaces an unsent one on the same topic.
 So after an hour offline you get the latest news, not sixty old updates.
@@ -65,6 +65,12 @@ class Queue:
                 name     TEXT NOT NULL,
                 at       REAL NOT NULL,
                 PRIMARY KEY (alarm_id, chat_id)
+            )""")
+        self._db.execute("""
+            CREATE TABLE IF NOT EXISTS silenced (
+                alarm_id TEXT PRIMARY KEY,
+                name     TEXT NOT NULL,
+                at       REAL NOT NULL
             )""")
         if "stale" in old_columns:
             return
@@ -161,6 +167,27 @@ class Queue:
     def forget_acknowledged(self, alarm_id: str) -> None:
         with self._db:
             self._db.execute("DELETE FROM acknowledged WHERE alarm_id = ?", (alarm_id,))
+            self._mark_stale(alarm_id)
+
+    def silence(self, alarm_id: str, name: str, at: float) -> None:
+        """The siren was silenced during this alarm. The first one to do so counts."""
+        with self._db:
+            if self._db.execute("INSERT OR IGNORE INTO silenced VALUES (?, ?, ?)", (alarm_id, name, at)).rowcount:
+                self._mark_stale(alarm_id)
+
+    def forget_silenced(self, alarm_id: str) -> None:
+        """The siren sounds again."""
+        with self._db:
+            if self._db.execute("DELETE FROM silenced WHERE alarm_id = ?", (alarm_id,)).rowcount:
+                self._mark_stale(alarm_id)
+
+    def silenced(self, alarm_id: str) -> tuple[str, float] | None:
+        """Who silenced the siren, and when."""
+        return self._db.execute("SELECT name, at FROM silenced WHERE alarm_id = ?", (alarm_id,)).fetchone()
+
+    def update_message(self, alarm_id: str) -> None:
+        """Its buttons have changed."""
+        with self._db:
             self._mark_stale(alarm_id)
 
     def drop_unsent_notice(self, topic: str, chat_id: int) -> None:

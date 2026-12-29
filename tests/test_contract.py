@@ -171,6 +171,13 @@ def test_requests_come_oldest_first(shared, mono):
     assert [r.on for r in shared.take_requests("water")] == [True, False, True, False]
 
 
+def test_off_wins_when_requests_come_at_the_same_moment(shared):
+    for _ in range(10):  # the files have random names, so their order says nothing
+        shared.send_request("water", on=False, by="Bob")
+        shared.send_request("water", on=True, by="Nhu")
+        assert [r.on for r in shared.take_requests("water")] == [True, False]
+
+
 def test_a_broken_request_is_dropped_without_blocking_others(shared):
     shared.send_request("water", on=False, by="Nhu")
     bad = shared.requests_dir / "bad.json"

@@ -86,9 +86,9 @@ class Telegram:
         self._call("editMessageText", chat_id=chat_id, message_id=message_id, text=text,
                    reply_markup=_keyboard(buttons))
 
-    def answer_tap(self, tap_id: str, text: str) -> None:
-        """Show a short note on the screen of whoever tapped."""
-        self._call("answerCallbackQuery", callback_query_id=tap_id, text=text)
+    def answer_tap(self, tap_id: str, text: str, alert: bool = False) -> None:
+        """Show a short note on the screen of whoever tapped. An alert stays until they close it."""
+        self._call("answerCallbackQuery", callback_query_id=tap_id, text=text, show_alert=alert)
 
     def wait_for_taps(self, offset: int | None) -> tuple[int | None, list[Tap]]:
         """Wait until someone taps a button, or for TAP_WAIT_S.

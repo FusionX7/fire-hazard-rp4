@@ -81,6 +81,23 @@ def test_silencing_stops_it_at_once_and_for_the_rest_of_this_alarm(world):
     assert not world.run(600)
 
 
+def test_says_who_silenced_it(world):
+    world.state = alarm(1, "smoke")
+    world.run(5)
+    assert world.shared.read_siren().silenced_by is None
+    world.switch(on=False)
+    world.run(1)
+    world.shared.send_request("siren", on=False, by="Bob")  # too late, it is silent already
+    world.run(2)
+    assert world.shared.read_siren().silenced_by == "Ann"
+    world.state = alarm(1, "fire", "smoke")
+    world.run(2)
+    assert world.shared.read_siren().silenced_by is None  # it sounds again
+    world.shared.send_request("siren", on=False, by="Bob")
+    world.run(2)
+    assert world.shared.read_siren().silenced_by == "Bob"
+
+
 def test_the_next_alarm_sounds_again(world):
     world.state = alarm(1)
     world.run(10)

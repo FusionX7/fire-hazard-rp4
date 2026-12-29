@@ -9,11 +9,16 @@ What it sends:
     a long alarm     an update every minute, then an all-clear
     smoke, then fire a message at once, also to people who acknowledged the smoke
     device trouble   camera lost, detector stopped or Pi overheating, and when it's over
+    water            opened, closed or failed, whoever asked for it
 
 Buttons under an alarm:
     Acknowledge      stops the updates, but only for the person who tapped it
     False alarm,     the same, and saves the answer in labels.jsonl, for judging
     Real fire        and retraining the model. The last answer counts
+    Silence siren    for this alarm, and only while the siren program runs
+    Open water       asks you to confirm within 30 seconds. Telegram can deliver a tap
+                     late, and this way a late one can't open the water
+    Stop water       at once, without a question
 
 Everyone sees who answered. Taps from people who aren't in secrets.toml are ignored.
 
@@ -31,10 +36,12 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from queue import Empty
+from secrets import token_hex
 
-from fire_hazard_cnn.contract import ContractError, DetectorState, SharedFiles
+from fire_hazard_cnn.contract import ContractError, DetectorState, SharedFiles, SirenStatus, WaterStatus
 from fire_hazard_cnn.message_queue import Queue
 from fire_hazard_cnn.settings import FAKE_DATA_DIR, FAKE_LIVE_DIR, SettingsError, load_secrets, load_settings
 from fire_hazard_cnn.tap_listener import TapListener
@@ -58,7 +65,15 @@ FINE_AFTER_S = 10.0  # and it must be over for this long before we say so
 HOT_C = 80.0  # the Pi slows itself down from here
 COOL_C = 75.0
 
+CONFIRM_WITHIN_S = 30.0
+WATER_ANSWERS_WITHIN_S = 3.0  # it normally takes a tenth of a second
+
 ACKNOWLEDGE = "ack"
+SILENCE = "silence"
+OPEN_WATER = "open_water"
+CONFIRM_WATER = "yes_water"
+CANCEL_WATER = "no_water"
+STOP_WATER = "stop_water"
 LABEL_WORDS = {"false_alarm": "False alarm", "real_fire": "Real fire"}
 
 
@@ -77,6 +92,10 @@ def duration(seconds: float) -> str:
     if minutes < 1:
         return "less than a minute"
     return f"{minutes} min" if minutes < 120 else f"{minutes // 60} hours"
+
+
+def by_whom(name: str | None) -> str:
+    return " from the Home app" if name == "Home" else f" by {name}" if name else ""
 
 
 def late_note(about_time: float | None, now: float) -> str:
@@ -107,6 +126,15 @@ class Watch:
             return False
         self.in_trouble, self._changed_at = trouble, None
         return True
+
+
+@dataclass(frozen=True)
+class Question:
+    """Whether to open the water, asked to one person."""
+
+    id: str
+    message_id: int
+    answer_by: float
 
 
 class Notifier:
@@ -149,6 +177,15 @@ class Notifier:
 
         self._fire_told = self._alarm is not None and self._was_fire_told(self._alarm.alarm_id)
 
+        # What the siren and water programs report. None while they aren't running.
+        self._siren: SirenStatus | None = None
+        self._water: WaterStatus | None = None
+        self._water_seen = False
+        self._water_fault: tuple[bool, bool] = (False, False)  # the last one we told: is there one, is it open
+        self._water_answers_by: float | None = None  # set while we wait for it to open
+        self._questions: dict[int, Question] = {}  # for each person. Forgotten in a restart, on purpose
+        self._shown: tuple[str | None, Buttons] = (None, [])  # the alarm and its siren and water buttons
+
     def step(self) -> None:
         """Run this once a second."""
         # The state is read before the alarms: the detector writes them the other
@@ -159,6 +196,10 @@ class Notifier:
         self._queue_new_alarms()
         self._follow_alarm(state)
         self._watch_devices(state)
+        self._watch_siren()
+        self._watch_water()
+        self._drop_old_questions()
+        self._update_buttons()
         self._send_waiting()
 
     # alarms ----------------------------------------------------------------
@@ -247,6 +288,18 @@ class Notifier:
             log.warning("ignored a tap from user %d, who isn't in allowed_user_ids", tap.user_id)
             return
         action, _, alarm_id = tap.data.partition(":")
+        if action == STOP_WATER:
+            self._stop_water(tap)
+            return
+        if action in (CONFIRM_WATER, CANCEL_WATER):
+            self._water_answered(tap, alarm_id, action == CONFIRM_WATER)
+            return
+        if alarm_id in self._queued and action == SILENCE:
+            self._silence(tap, alarm_id)
+            return
+        if alarm_id in self._queued and action == OPEN_WATER:
+            self._ask_about_water(tap)
+            return
         if alarm_id not in self._queued or action not in (ACKNOWLEDGE, *LABEL_WORDS):
             self._answer(tap, "I don't know this alarm any more")
             return
@@ -268,9 +321,9 @@ class Notifier:
         log.info("alarm %s: %s, by %s", alarm_id, action, tap.name)
         self._answer(tap, note)
 
-    def _answer(self, tap: Tap, note: str) -> None:
+    def _answer(self, tap: Tap, note: str, alert: bool = False) -> None:
         try:
-            self._telegram.answer_tap(tap.id, note)
+            self._telegram.answer_tap(tap.id, note, alert)
         except BadToken:
             raise
         except TelegramError as e:  # only the note is lost, such as for a tap from an hour ago
@@ -281,12 +334,184 @@ class Notifier:
         acknowledged = self._queue.acknowledged(alarm_id)
         label = self._shared.read_labels().get(alarm_id)
         lines = [f"👁 Seen by {name} at {datetime.fromtimestamp(at):%H:%M}" for name, at in acknowledged.values()]
+        if silenced := self._queue.silenced(alarm_id):
+            name, at = silenced
+            lines.append(f"🔇 Siren silenced{by_whom(name)} at {datetime.fromtimestamp(at):%H:%M}")
         if label:
             lines.append(f"🏷 {LABEL_WORDS[label.label]}, says {label.by}")
         rows = [] if chat_id in acknowledged else [_acknowledge_row(alarm_id)]
+        rows += self._device_rows(alarm_id)
         rows.append([("✓ " * (label is not None and label.label == name) + words, f"{name}:{alarm_id}")
                      for name, words in LABEL_WORDS.items()])
         return "\n\n".join([text, "\n".join(lines)] if lines else [text]), rows
+
+    # siren and water --------------------------------------------------------
+
+    def _device_rows(self, alarm_id: str, new_fire: bool = False) -> Buttons:
+        """The siren and water buttons, for the alarm that is going on. None for a program that isn't running.
+
+        ``new_fire`` is for the message about fire after smoke: a silenced siren
+        starts again then, but may not have said so yet.
+        """
+        rows = []
+        if self._alarm is None or self._alarm.alarm_id != alarm_id:
+            return rows
+        if self._siren is not None and (new_fire or self._siren.reason != "silenced"):
+            rows.append([("🔇 Silence siren", f"{SILENCE}:{alarm_id}")])
+        if self._water is not None:
+            rows.append(STOP_ROW if self._water.is_open else [("💧 Open water", f"{OPEN_WATER}:{alarm_id}")])
+        return rows
+
+    def _update_buttons(self) -> None:
+        """Show other buttons under the alarm when the siren or the water changed, and none when it is over."""
+        alarm_id = self._alarm.alarm_id if self._alarm else None
+        before, now = self._shown, (alarm_id, self._device_rows(alarm_id))
+        if now != before:
+            for changed_id, rows in (before, now):
+                if rows:
+                    self._queue.update_message(changed_id)
+            self._shown = now
+
+    def _watch_siren(self) -> None:
+        siren = self._shared.read_siren()
+        self._siren = siren if self._shared.is_fresh(siren) else None
+        if self._siren is None or self._alarm is None:
+            return
+        if self._siren.reason == "silenced":
+            self._queue.silence(self._alarm.alarm_id, self._siren.silenced_by or "", self._clock())
+        elif self._siren.reason == "alarm":  # such as fire after silenced smoke
+            self._queue.forget_silenced(self._alarm.alarm_id)
+
+    def _silence(self, tap: Tap, alarm_id: str) -> None:
+        # A button under an old alarm must not silence a new one.
+        if self._alarm is None or self._alarm.alarm_id != alarm_id:
+            self._answer(tap, "This alarm is over")
+        elif self._siren is None:
+            self._answer(tap, "The siren program isn't running, so it can't be silenced from here.", alert=True)
+        elif self._siren.reason == "silenced":
+            self._answer(tap, "The siren is already silenced")
+        elif self._request("siren", False, tap):
+            self._answer(tap, "Silencing the siren")
+        else:
+            self._answer(tap, "Couldn't silence the siren. Please tap again.", alert=True)
+
+    def _request(self, device: str, on: bool, tap: Tap) -> bool:
+        try:
+            self._shared.send_request(device, on=on, by=tap.name)
+        except OSError:
+            log.exception("couldn't ask the %s program", device)
+            return False
+        log.info("asked to switch the %s %s, by %s", device, "on" if on else "off", tap.name)
+        return True
+
+    def _watch_water(self) -> None:
+        """Tell everyone when the water opens, closes or fails."""
+        now = self._monotonic()
+        water = self._shared.read_water()
+        self._water = water = water if self._shared.is_fresh(water) else None
+        was_open = self._queue.ongoing("water")
+
+        if water is None:
+            if was_open:
+                self._water_answers_by = None
+                self._add_notice("water", "⚠️ The water program stopped while the water was open. "
+                                          "Check that no water is running. If it is, close the tap by hand!", ends=True)
+        else:
+            fault = (water.fault is not None, water.is_open)
+            if not self._water_seen and not water.is_open:
+                self._water_fault = fault  # from before we started
+            self._water_seen = True
+            if water.fault and fault != self._water_fault:
+                self._water_answers_by = None
+                self._add_notice("water", f"⚠️ {water.fault}", ends=not water.is_open)
+            elif water.is_open and not was_open:
+                self._add_notice("water", f"💧 Water opened{by_whom(water.opened_by)}. "
+                                          "It closes by itself after 30 seconds.", ends=False)
+            elif was_open and not water.is_open:
+                seconds = max(1, round(self._clock() - was_open.since))
+                self._add_notice("water", "✅ The water is closed again. It was open for "
+                                          f"{f'{seconds} seconds' if seconds < 120 else duration(seconds)}.", ends=True)
+            self._water_fault = fault
+            if water.is_open:
+                self._water_answers_by = None
+        if self._water_answers_by is not None and now >= self._water_answers_by:
+            self._water_answers_by = None
+            why = water.fault if water and water.fault else "There is no sign that the water opened. Check it."
+            self._add_notice("water", f"⚠️ {why}", ends=True)
+
+    def _ask_about_water(self, tap: Tap) -> None:
+        if self._water is None:
+            self._answer(tap, "The water program isn't running, so the water can't be opened from here.", alert=True)
+            return
+        if self._water.is_open:
+            self._answer(tap, "The water is already open")
+            return
+        question_id = token_hex(4)
+        answer_by = self._monotonic() + CONFIRM_WITHIN_S  # from before sending, which can take a while
+        try:
+            # Not through the queue: a question that arrives late is worse than none.
+            message_id = self._telegram.send_text(
+                tap.user_id, f"{self._label}💧 Open the water for 30 seconds?\n"
+                             "Never on burning oil, or on anything that is plugged in.", silent=True,
+                buttons=[[("Yes, open the water", f"{CONFIRM_WATER}:{question_id}")],
+                         [("Cancel", f"{CANCEL_WATER}:{question_id}")]])
+        except BadToken:
+            raise
+        except TelegramError as e:
+            log.warning("couldn't ask %s about the water: %s", tap.name, e)
+            self._answer(tap, "Something went wrong. Please tap again.", alert=True)
+            return
+        if old := self._questions.pop(tap.user_id, None):
+            self._edit(tap.user_id, old.message_id, "Asked again below.")
+        self._questions[tap.user_id] = Question(question_id, message_id, answer_by)
+        self._answer(tap, "Please confirm")
+
+    def _water_answered(self, tap: Tap, question_id: str, yes: bool) -> None:
+        question = self._questions.get(tap.user_id)
+        if question is None or question.id != question_id or self._monotonic() >= question.answer_by:
+            self._answer(tap, "Too late, or already answered. Tap Open water again if you need it.", alert=yes)
+            return
+        del self._questions[tap.user_id]
+        if not yes:
+            self._answer(tap, "Cancelled")
+            self._edit(tap.user_id, question.message_id, "Cancelled. You didn't open the water.")
+        elif self._water is None or not self._request("water", True, tap):
+            self._answer(tap, "The water program doesn't work, so the water can't be opened from here.", alert=True)
+            self._edit(tap.user_id, question.message_id, "⚠️ The water can't be opened from here.")
+        else:
+            self._water_answers_by = self._monotonic() + WATER_ANSWERS_WITHIN_S
+            self._answer(tap, "Opening the water")
+            self._edit(tap.user_id, question.message_id, "💧 You asked to open the water.", [STOP_ROW])
+
+    def _drop_old_questions(self) -> None:
+        for chat_id, question in list(self._questions.items()):
+            if self._monotonic() >= question.answer_by:
+                del self._questions[chat_id]
+                self._edit(chat_id, question.message_id, "You didn't confirm within 30 seconds, "
+                                                         "so this didn't open the water.")
+
+    def stop_water_at_once(self, tap: Tap) -> None:
+        """For the listener's thread, so it uses only the shared files. handle_tap() gets the same tap later."""
+        if tap.user_id in self._chat_ids and tap.data.partition(":")[0] == STOP_WATER:
+            self._shared.send_request("water", on=False, by=tap.name)
+
+    def _stop_water(self, tap: Tap) -> None:
+        # Asked again here: someone's "yes" may have been waiting in front of this tap.
+        asked = self._request("water", False, tap)
+        self._water_answers_by = None
+        if not asked or self._water is None:
+            self._answer(tap, "The water program doesn't work. Close the tap by hand!", alert=True)
+        else:
+            self._answer(tap, "Stopping the water")
+
+    def _edit(self, chat_id: int, message_id: int, text: str, buttons: Buttons = ()) -> None:
+        """Tidy up a question. Nothing depends on it, so it isn't tried again."""
+        try:
+            self._telegram.edit_text(chat_id, message_id, self._label + text, buttons)
+        except BadToken:
+            raise
+        except TelegramError as e:
+            log.info("didn't update a question to user %d: %s", chat_id, e)
 
     # devices ---------------------------------------------------------------
 
@@ -351,7 +576,11 @@ class Notifier:
             if waiting.part == "text":
                 text, buttons = self._with_answers(waiting.alarm_id, text, chat_id)
             elif self._alarm is not None and waiting.alarm_id == self._alarm.alarm_id:
-                buttons = [_acknowledge_row(waiting.alarm_id)]  # an update, so you can stop them right there
+                # An update, so you can stop them right there.
+                buttons = [_acknowledge_row(waiting.alarm_id),
+                           *self._device_rows(waiting.alarm_id, new_fire=waiting.topic == "now fire")]
+            elif waiting.topic == "water" and self._water is not None and self._water.is_open:
+                buttons = [STOP_ROW]
             text = self._label + late_note(waiting.about_time, self._clock()) + text
             try:
                 message_id = self._telegram.send_text(chat_id, text, waiting.reply_to, waiting.silent, buttons)
@@ -444,6 +673,9 @@ class Notifier:
         log.error("Telegram refused a message to user %d: %s. Trying again in %d s", chat_id, why, seconds)
 
 
+STOP_ROW = [("⛔ Stop water", STOP_WATER)]
+
+
 def _acknowledge_row(alarm_id: str) -> list[tuple[str, str]]:
     return [("✋ Acknowledge", f"{ACKNOWLEDGE}:{alarm_id}")]
 
@@ -499,7 +731,8 @@ def main() -> None:
             raise
         except TelegramError as e:
             log.warning("can't reach Telegram yet (%s). Alarms wait in the queue until it works", e)
-        listener = TapListener(Telegram(secrets.bot_token))  # its own connection, as it has its own thread
+        # Its own connection, as it has its own thread.
+        listener = TapListener(Telegram(secrets.bot_token), at_once=notifier.stop_water_at_once)
         listener.start()
         run(notifier, listener)
     except BadToken as e:

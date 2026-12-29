@@ -19,10 +19,13 @@ from fire_hazard_cnn import notifier as module
 from fire_hazard_cnn import telegram as telegram_module
 from fire_hazard_cnn.contract import Alarm, DetectorState, SharedFiles
 from fire_hazard_cnn.fake_detector import CASES, FakeDetector
+from fire_hazard_cnn.gpio import SimulatedOutput
 from fire_hazard_cnn.message_queue import Queue
 from fire_hazard_cnn.notifier import Notifier, duration
+from fire_hazard_cnn.siren import Siren
 from fire_hazard_cnn.tap_listener import TapListener
 from fire_hazard_cnn.telegram import BadToken, Refused, Tap, Telegram, Unreachable
+from fire_hazard_cnn.water import MAX_OPEN_S, Water
 
 TOKEN = "123456789:" + "FAKE-token_for_tests" * 2
 ANN, BOB = 111, 222
@@ -38,6 +41,7 @@ class StandIn:
         self.order = []     # "text" and "photo", as they arrived
         self.edits = []     # everything sent along with each edited message
         self.notes = []     # what was shown to people who tapped
+        self.alerts = []    # those that stay on the screen
         self.updates = []   # taps that Telegram still holds
         self.answer_edit = lambda body: (200, {"ok": True, "result": True})
         self.answer_updates = self.give_updates
@@ -89,7 +93,9 @@ class StandIn:
                     if answer["ok"]:
                         stand_in.edits.append(json.loads(body))
                 elif self.path.endswith("/answerCallbackQuery"):
-                    stand_in.notes.append(json.loads(body)["text"])
+                    body = json.loads(body)
+                    stand_in.notes.append(body["text"])
+                    stand_in.alerts += [body["text"]] if body["show_alert"] else []
                     status, answer = 200, {"ok": True, "result": True}
                 elif self.path.endswith("/getUpdates"):
                     status, answer = stand_in.answer_updates(json.loads(body))
@@ -149,6 +155,7 @@ class World:
         self.state = DetectorState(cpu_temp_c=55.0)  # what the detector reports. None when it isn't running
         self.count = 0
         self.queue = None
+        self.devices = []  # the siren and water programs, when they run
 
     def clock(self):
         return 1_800_000_000.0 + self.now
@@ -166,6 +173,8 @@ class World:
         for _ in range(seconds):
             if self.state:
                 self.shared.write_state(self.state)
+            for device in self.devices:
+                device.step()
             self.notifier.step()
             self.now += 1
 
@@ -804,7 +813,7 @@ def test_taps_from_other_accounts_are_ignored(world, server, caplog, action):
     assert "ignored a tap from user 999" in caplog.text
 
 
-@pytest.mark.parametrize("data", ["ack:alarm-999", "open_water:alarm-001", "false_alarm:../../x", "ack", "", ":::"])
+@pytest.mark.parametrize("data", ["ack:alarm-999", "open_water:alarm-999", "silence:alarm-999", "false_alarm:../../x", "ack", "", ":::"])
 def test_unknown_buttons_do_nothing(world, server, data):
     world.alarm()
     world.run(3)
@@ -864,6 +873,416 @@ def test_answer_while_bob_is_unreachable_is_in_his_first_message(world, server):
     world.run(70)
     assert "🏷 False alarm, says Ann" in server.texts(BOB)[0]
     assert [body["chat_id"] for body in server.edits] == [ANN]
+
+
+# siren and water -------------------------------------------------------------
+
+@pytest.fixture
+def siren(world):
+    output = SimulatedOutput("siren")
+    world.devices.append(Siren(world.shared, output, monotonic=lambda: world.now))
+    return output
+
+
+@pytest.fixture
+def valve(world):
+    output = SimulatedOutput("water")
+    world.devices.append(Water(world.shared, output, monotonic=lambda: world.now))
+    return output
+
+
+def press(world, words, user_id=ANN, name="Ann"):
+    """Tap the newest button that says this, wherever this person sees it."""
+    shown = {}
+    for number, body in enumerate(world.server.fields, 1):
+        if body["chat_id"] == user_id:
+            shown[number] = buttons(body)
+    for body in world.server.edits:
+        if body["chat_id"] == user_id:
+            shown[body["message_id"]] = buttons(body)
+    data = [found[words] for _, found in sorted(shown.items()) if words in found][-1]
+    world.notifier.handle_tap(Tap(id="tap", user_id=user_id, name=name, data=data))
+
+
+def news(server, chat_id=ANN):
+    """Messages about the water, without the questions."""
+    return [text for text in server.texts(chat_id) if "ater" in text and "Open the water" not in text]
+
+
+def now_shown(server, message_id=1):
+    return [body for body in server.edits if body["message_id"] == message_id][-1]
+
+
+def test_buttons_only_for_programs_that_run_and_alarms_that_are_on(world, server, siren, valve):
+    world.fire("fire")
+    world.run(1)
+    assert list(buttons(server.fields[0])) == ["✋ Acknowledge", "🔇 Silence siren", "💧 Open water",
+                                               "False alarm", "Real fire"]
+    world.run(62)
+    assert list(buttons(server.fields[1])) == ["✋ Acknowledge", "🔇 Silence siren", "💧 Open water"]
+    assert server.edits == []
+    world.devices.clear()  # both programs stop
+    world.run(12)
+    assert list(buttons(now_shown(server))) == ["✋ Acknowledge", "False alarm", "Real fire"]
+
+
+def test_buttons_go_away_when_the_alarm_is_over(world, server, siren, valve):
+    world.fire("fire")
+    world.run(10)
+    world.fire_ends()
+    world.run(10)
+    [edit] = server.edits
+    assert list(buttons(edit)) == ["✋ Acknowledge", "False alarm", "Real fire"]
+
+
+def test_silence_button_silences_and_everyone_sees_who_did_it(world, server, siren):
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    world.fire("fire")
+    world.run(5)
+    assert siren.is_on
+    press(world, "🔇 Silence siren")
+    world.run(3)
+    assert not siren.is_on
+    assert server.notes == ["Silencing the siren"]
+    assert {body["chat_id"] for body in server.edits} == {ANN, BOB}
+    for body in server.edits:
+        assert "🔇 Siren silenced by Ann at " in body["text"]
+        assert "🔇 Silence siren" not in buttons(body)
+        assert "✋ Acknowledge" in buttons(body)  # silencing doesn't stop the updates
+
+    world.fire_ends()
+    world.run(20)
+    world.tap("false_alarm")
+    world.run(3)
+    assert "🔇 Siren silenced by Ann at " in server.edits[-1]["text"]  # also when it's over
+
+
+def test_silencing_from_home_shows_too(world, server, siren):
+    world.fire("fire")
+    world.run(5)
+    world.shared.send_request("siren", on=False, by="Home")
+    world.run(3)
+    assert "🔇 Siren silenced from the Home app at " in now_shown(server)["text"]
+    world.tap("silence")  # on a screen that didn't update yet
+    assert server.notes == ["The siren is already silenced"]
+
+
+def test_fire_after_silenced_smoke_brings_the_button_back(world, server, siren):
+    world.fire("smoke")
+    world.run(5)
+    press(world, "🔇 Silence siren")
+    world.run(5)
+    world.state = replace(world.state, kinds=("fire", "smoke"))
+    world.shared.write_state(world.state)
+    world.notifier.step()  # the notifier sees the fire before the siren does
+    assert "🔇 Silence siren" in buttons(server.fields[-1])
+    world.run(3)
+    assert siren.is_on
+    assert "🔇 Silence siren" in buttons(now_shown(server))
+    assert "silenced" not in now_shown(server)["text"]
+    press(world, "🔇 Silence siren", name="Bob")
+    world.run(3)
+    assert not siren.is_on
+    assert "silenced by Bob" in now_shown(server)["text"]
+
+
+def test_old_button_does_not_silence_a_new_alarm(world, server, siren):
+    world.fire("fire")
+    world.run(5)
+    world.fire_ends()
+    world.run(10)
+    world.fire("fire")
+    world.run(5)
+    world.tap("silence", alarm_id="alarm-001")
+    world.run(3)
+    assert siren.is_on
+    assert server.notes == ["This alarm is over"]
+    world.tap("false_alarm", alarm_id="alarm-001")
+    world.run(2)
+    assert "🔇 Silence siren" not in buttons(now_shown(server))
+
+
+def test_silencing_that_can_not_work_says_so(world, server, siren, monkeypatch):
+    world.fire("fire")
+    world.run(5)
+    monkeypatch.setattr(world.shared, "send_request", full_disk)
+    press(world, "🔇 Silence siren")
+    assert "Couldn't silence" in server.alerts[0]
+    world.devices.clear()
+    world.run(12)
+    world.tap("silence")
+    assert "isn't running" in server.alerts[1]
+
+
+def full_disk(*args, **kwargs):
+    raise OSError("No space left on device")
+
+
+def test_water_opens_only_after_a_yes_and_everyone_hears_about_it(world, server, valve):
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    world.run(5)
+    assert not valve.is_on
+    assert "Never on burning oil" in server.texts(ANN)[-1]
+    assert not any("Open the water" in text for text in server.texts(BOB))
+
+    press(world, "Yes, open the water")
+    world.run(2)
+    assert valve.is_on
+    assert "⛔ Stop water" in buttons(now_shown(server, 3))  # right where Ann said yes
+    for chat_id in (ANN, BOB):
+        assert news(server, chat_id) == ["💧 Water opened by Ann. It closes by itself after 30 seconds."]
+    assert "⛔ Stop water" in buttons(now_shown(server)) and "💧 Open water" not in buttons(now_shown(server))
+
+    world.run(35)
+    assert not valve.is_on
+    for chat_id in (ANN, BOB):
+        assert news(server, chat_id)[1:] == ["✅ The water is closed again. It was open for 30 seconds."]
+    assert "💧 Open water" in buttons(now_shown(server))
+    assert MAX_OPEN_S == 30  # the messages say so
+
+
+def test_anyone_can_stop_the_water_with_one_tap(world, server, valve):
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    world.shared.send_request("water", on=True, by="Home")  # without an alarm
+    world.run(3)
+    assert valve.is_on
+    assert news(server, BOB) == ["💧 Water opened from the Home app. It closes by itself after 30 seconds."]
+    press(world, "⛔ Stop water", user_id=BOB, name="Bob")
+    world.run(3)
+    assert not valve.is_on
+    assert news(server, BOB)[1:] == ["✅ The water is closed again. It was open for 3 seconds."]
+    assert server.notes == ["Stopping the water"]
+    assert buttons(server.fields[-1]) == {}
+
+
+@pytest.mark.parametrize("seconds, opens", [(29, True), (30, False), (600, False)])
+def test_late_yes_does_not_open_the_water(world, server, valve, seconds, opens):
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    yes = buttons(server.fields[-1])["Yes, open the water"]
+    world.now += seconds  # nothing runs meanwhile, as in a long outage
+    world.notifier.handle_tap(Tap(id="tap", user_id=ANN, name="Ann", data=yes))
+    world.shared.write_water(world.shared.read_water())
+    world.run(2)
+    assert valve.is_on == opens
+
+
+def test_unanswered_question_says_that_nothing_opened(world, server, valve):
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    world.run(40)
+    [edit] = [body for body in server.edits if body["message_id"] == 2]
+    assert "didn't open the water" in edit["text"] and buttons(edit) == {}
+    press(world, "💧 Open water")  # and it can be asked again
+    press(world, "Yes, open the water")
+    world.run(2)
+    assert valve.is_on
+
+
+def test_each_yes_counts_once_and_only_for_the_newest_question(world, server, valve):
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    old = buttons(server.fields[-1])["Yes, open the water"]
+    press(world, "💧 Open water")
+    new = buttons(server.fields[-1])["Yes, open the water"]
+    world.notifier.handle_tap(Tap(id="tap", user_id=ANN, name="Ann", data=old))
+    world.run(2)
+    assert not valve.is_on and "Too late" in server.alerts[-1]
+    world.notifier.handle_tap(Tap(id="tap", user_id=ANN, name="Ann", data=new))
+    world.run(2)
+    press(world, "⛔ Stop water")
+    world.run(2)
+    world.notifier.handle_tap(Tap(id="tap", user_id=ANN, name="Ann", data=new))
+    world.run(2)
+    assert not valve.is_on
+
+
+def test_question_can_not_be_answered_by_someone_else_or_after_a_restart(world, server, valve):
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    yes = buttons(server.fields[-1])["Yes, open the water"]
+    world.notifier.handle_tap(Tap(id="tap", user_id=BOB, name="Bob", data=yes))
+    world.stop()
+    world.start(chat_ids=(ANN, BOB))
+    world.run(1)
+    world.notifier.handle_tap(Tap(id="tap", user_id=ANN, name="Ann", data=yes))
+    world.run(3)
+    assert not valve.is_on
+
+
+def test_cancel_leaves_the_water_closed(world, server, valve):
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    yes = buttons(server.fields[-1])["Yes, open the water"]
+    press(world, "Cancel")
+    world.notifier.handle_tap(Tap(id="tap", user_id=ANN, name="Ann", data=yes))
+    world.run(5)
+    assert not valve.is_on
+    assert "Cancelled" in now_shown(server, 2)["text"] and buttons(now_shown(server, 2)) == {}
+    assert news(server) == []
+
+
+@pytest.mark.parametrize("data", ["silence:alarm-001", "open_water:alarm-001", "yes_water:x", "stop_water"])
+def test_strangers_can_not_touch_the_siren_or_the_water(world, server, siren, valve, data):
+    world.fire("fire")
+    world.shared.send_request("water", on=True, by="Home")
+    world.run(3)
+    count = len(server.received)
+    tap = Tap(id="tap", user_id=999, name="Eve", data=data)
+    world.notifier.stop_water_at_once(tap)
+    world.notifier.handle_tap(tap)
+    world.run(3)
+    assert siren.is_on and valve.is_on
+    assert (server.notes, len(server.received)) == ([], count)
+
+
+def test_valve_that_does_not_open_is_reported_every_time(world, server, valve, monkeypatch):
+    def broken(on):
+        if on:
+            raise OSError("pin is busy")
+
+    monkeypatch.setattr(valve, "set", broken)
+    world.fire("fire")
+    world.run(5)
+    for _ in range(2):  # the second time, its status looks the same as before
+        press(world, "💧 Open water")
+        press(world, "Yes, open the water")
+        world.run(8)
+    assert news(server) == ["⚠️ The water didn't open: pin is busy"] * 2
+    world.stop()
+    world.start()
+    world.run(5)
+    assert len(news(server)) == 2  # old news after a restart
+
+
+def test_valve_that_does_not_close_is_reported_until_it_does(world, server, valve, monkeypatch):
+    world.shared.send_request("water", on=True, by="Home")
+    world.run(3)
+    works = valve.set
+
+    def stuck(on):
+        if not on:
+            raise OSError("pin is busy")
+
+    monkeypatch.setattr(valve, "set", stuck)
+    world.run(60)
+    assert len(news(server)) == 2
+    assert "may still be running. Close the tap by hand!" in news(server)[1]
+    assert "⛔ Stop water" in buttons(server.fields[-1])
+    assert not server.fields[-1]["disable_notification"]
+    monkeypatch.setattr(valve, "set", works)
+    world.run(5)
+    assert news(server)[2].startswith("✅ The water is closed again. It was open for 6")
+
+
+def test_water_program_that_stops_while_open_is_reported_once(world, server, valve):
+    world.shared.send_request("water", on=True, by="Home")
+    world.run(3)
+    world.devices.clear()
+    world.run(30)
+    assert len(news(server)) == 2
+    assert "close the tap by hand" in news(server)[1]
+
+
+def test_water_program_that_stops_before_it_opens_is_reported(world, server, valve):
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    press(world, "Yes, open the water")
+    world.devices.clear()
+    world.run(20)
+    assert news(server) == ["⚠️ There is no sign that the water opened. Check it."]
+
+
+def test_stopping_right_after_yes_is_not_a_failure(world, server, valve):
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    press(world, "Yes, open the water")
+    press(world, "⛔ Stop water")
+    world.run(10)
+    assert news(server) == []
+
+
+def test_restart_while_the_water_is_open_still_says_that_it_closed(world, server, valve):
+    world.shared.send_request("water", on=True, by="Home")
+    world.run(3)
+    world.stop()
+    world.start()
+    world.run(40)
+    assert len(news(server)) == 2 and "closed again" in news(server)[1]
+
+
+def test_water_that_can_not_be_asked_says_so(world, server, valve, monkeypatch):
+    world.tap("stop_water")
+    assert "Close the tap by hand!" in server.alerts[0]  # the notifier hasn't seen the program yet
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    monkeypatch.setattr(world.shared, "send_request", full_disk)
+    press(world, "Yes, open the water")
+    assert "can't be opened from here" in server.alerts[1]
+    world.tap("stop_water")
+    assert "Close the tap by hand!" in server.alerts[2]
+    monkeypatch.undo()
+    world.devices.clear()
+    world.run(12)
+    world.tap("open_water")
+    assert "isn't running" in server.alerts[3]
+    assert news(server) == []
+
+
+def test_stop_water_is_sent_even_when_its_program_seems_dead(world, server, valve):
+    world.shared.send_request("water", on=True, by="Home")
+    [water] = world.devices
+    water.step()
+    assert valve.is_on
+    world.tap("stop_water")  # the notifier hasn't looked yet
+    water.step()
+    assert not valve.is_on
+
+
+def test_water_that_is_open_is_not_opened_again(world, server, valve):
+    world.fire("fire")
+    world.run(5)
+    world.shared.send_request("water", on=True, by="Home")
+    world.run(1)
+    count = len(server.received)
+    world.tap("open_water")
+    assert server.notes == ["The water is already open"]
+    assert len(server.received) == count
+
+
+def test_question_that_can_not_be_sent_says_so(world, server, valve):
+    world.fire("fire")
+    world.run(5)
+    server.answer = lambda chat, text: refuse(502, "Bad Gateway")
+    world.tap("open_water")
+    assert "tap again" in server.alerts[0]
+
+
+def test_label_is_on_the_water_messages_too(world, server, valve):
+    world.notifier._label = "TEST\n"
+    world.fire("fire")
+    world.run(5)
+    press(world, "💧 Open water")
+    press(world, "Yes, open the water")
+    world.run(3)
+    assert len(server.received) == 3
+    assert all(body["text"].startswith("TEST\n") for body in server.fields + server.edits)
 
 
 # receiving taps --------------------------------------------------------------
@@ -931,6 +1350,17 @@ def test_listener_keeps_trying(server, listener, caplog, trouble, wait):
     server.tap(ANN, "ack:alarm-001")
     assert listener.taps.get(timeout=5).user_id == ANN
     assert ("another notifier" in caplog.text) == (wait == 30 and "Conflict" in caplog.text)
+
+
+def test_tap_is_still_passed_on_when_acting_at_once_fails(server, caplog):
+    def broken(tap):
+        raise OSError("No space left on device")
+
+    TapListener(Telegram(TOKEN, server.url), at_once=broken).start()
+    listener = [t for t in threading.enumerate() if t.name == "tap-listener"][-1]
+    server.tap(ANN, "stop_water")
+    assert listener.taps.get(timeout=5).data == "stop_water"
+    assert "couldn't act on a tap at once" in caplog.text
 
 
 def test_listener_passes_on_a_bad_token(server, listener):
@@ -1099,6 +1529,8 @@ OLD_VERSIONS = {
     "with photos": f"{OLD_COLUMNS}, part TEXT NOT NULL DEFAULT 'text', gave_up INTEGER NOT NULL DEFAULT 0",
     "with notices": f"{OLD_COLUMNS}, part TEXT NOT NULL DEFAULT 'text', gave_up INTEGER NOT NULL DEFAULT 0, "
                     "topic TEXT, silent INTEGER NOT NULL DEFAULT 0",
+    "with answers": f"{OLD_COLUMNS}, part TEXT NOT NULL DEFAULT 'text', gave_up INTEGER NOT NULL DEFAULT 0, "
+                    "topic TEXT, silent INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -1110,7 +1542,7 @@ def test_queue_from_earlier_versions_is_upgraded(world, server, tmp_path, versio
     path.unlink()
     old = sqlite3.connect(path)
     old.execute(f"CREATE TABLE messages ({OLD_VERSIONS[version]})")
-    if version == "with notices":
+    if version in ("with notices", "with answers"):
         old.execute("CREATE TABLE ongoing (topic TEXT PRIMARY KEY, since REAL NOT NULL, alarm_id TEXT)")
     row = "INSERT INTO messages (id, alarm_id, chat_id, text, refusals, message_id"
     old.execute(f"{row}) VALUES (1, 'alarm-001', 111, 'sent before', 0, 55)")
@@ -1266,6 +1698,31 @@ def test_the_real_program_acts_on_a_tap(tmp_path, server):
         server.answer_updates = lambda body: refuse(401, "Unauthorized")
         assert program.wait(10) == 1  # a token that is revoked later is noticed too
     finally:
+        program.kill()
+
+
+def test_the_real_program_stops_the_water_while_a_photo_is_being_sent(tmp_path, server):
+    shared = SharedFiles(tmp_path / "data", tmp_path / "live")
+    sending, sent = threading.Event(), threading.Event()
+
+    def slowly(*args):
+        sending.set()
+        sent.wait(8)
+        return server.accept_photo(*args)
+
+    server.answer_photo = slowly
+    shared.write_alarm(Alarm(id="alarm-1", camera="camera 1", kind="fire", confidence=0.9,
+                             started_at=time.time()), JPEG)
+    program = subprocess.Popen([sys.executable, "-c", PROGRAM.format(token=TOKEN, url=server.url,
+                                                                     data=str(tmp_path / "data"))])
+    live = SharedFiles(tmp_path / "data", tmp_path / "data" / "live")
+    try:
+        assert sending.wait(15)
+        server.tap(ANN, "stop_water")
+        wait_until(lambda: any(r.stops_water for r in live.take_requests("water")), seconds=5)
+        assert server.photos == []
+    finally:
+        sent.set()
         program.kill()
 
 

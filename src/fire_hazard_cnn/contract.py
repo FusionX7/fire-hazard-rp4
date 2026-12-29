@@ -116,6 +116,7 @@ class SirenStatus(_Status):
 
     sounding: bool
     reason: str | None = None  # "alarm", "switch" or "silenced"
+    silenced_by: str | None = None
 
     def __post_init__(self) -> None:
         _check_bool("sounding", self.sounding)
@@ -393,7 +394,7 @@ class SharedFiles:
                 taken.append(request)
             else:
                 log.warning("dropping an old request: %s", request)
-        return sorted(taken, key=lambda r: r.created_mono)
+        return sorted(taken, key=lambda r: (r.created_mono, not r.on))  # at the same moment, off comes last and wins
 
     # labels ----------------------------------------------------------------
 

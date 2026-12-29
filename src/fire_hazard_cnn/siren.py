@@ -51,6 +51,7 @@ class Siren:
         self._alarm_id: str | None = None  # the alarm going on now
         self._fire_seen = False  # in this alarm, not only smoke
         self._silenced = False  # this alarm
+        self._silenced_by: str | None = None
         self._by_hand = False
         self._no_alarm_since: float | None = None
         self._output_problem = ""
@@ -91,7 +92,8 @@ class Siren:
         log.info("switched %s by %s", "on" if request.on else "off", request.by)
         if not request.on:
             self._by_hand = False
-            self._silenced = self._alarm_id is not None
+            if self._alarm_id is not None and not self._silenced:
+                self._silenced, self._silenced_by = True, request.by
         elif self._alarm_id is not None:
             self._silenced = False  # then it stops at the all-clear, like any alarm
         else:
@@ -117,11 +119,13 @@ class Siren:
                 self._output_problem = str(e)
 
         now = self._monotonic()
-        if (sounding, reason) == self._reported and now - self._reported_at < REPORT_EVERY_S:
+        silenced_by = self._silenced_by if reason == "silenced" else None
+        news = (sounding, reason, silenced_by)
+        if news == self._reported and now - self._reported_at < REPORT_EVERY_S:
             return
-        self._reported, self._reported_at = (sounding, reason), now
+        self._reported, self._reported_at = news, now
         try:
-            self._shared.write_siren(SirenStatus(sounding=sounding, reason=reason))
+            self._shared.write_siren(SirenStatus(sounding=sounding, reason=reason, silenced_by=silenced_by))
         except OSError:
             log.exception("couldn't save the siren's status")
 
