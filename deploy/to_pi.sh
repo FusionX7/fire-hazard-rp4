@@ -26,7 +26,7 @@ for file in "${files[@]}"; do
 done
 
 if [ -e .env ]; then
-    files+=(.env)  # the GPIO pins. Without it, the siren and the water only pretend
+    files+=(.env)  # the GPIO pins. Without it, the siren and the water stay off
 fi
 
 echo "Copying to $pi:fire-hazard"

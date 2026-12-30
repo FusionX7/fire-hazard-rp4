@@ -1,9 +1,11 @@
-# Runs the water program on the Pi. Not installed yet: that comes with the real
-# valve (W5 in the tracker), when deploy/install.sh gets it too.
+# Runs the water program on the Pi. deploy/install.sh fills in the folder, and
+# installs this only when .env has a pin for the water.
 [Unit]
 Description=Fire water: opens the valve when a person asks
 # Never give up, however often it fails: starting it closes the valve
 StartLimitIntervalSec=0
+# Started and stopped together with the others
+PartOf=fire-hazard.target
 
 [Service]
 WorkingDirectory=@FOLDER@
@@ -18,4 +20,4 @@ RestartSec=1
 TimeoutStopSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=fire-hazard.target

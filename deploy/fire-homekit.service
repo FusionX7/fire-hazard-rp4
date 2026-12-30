@@ -1,0 +1,17 @@
+# Runs the HomeKit program on the Pi. deploy/install.sh fills in the folder and installs this.
+[Unit]
+Description=Fire HomeKit: shows the alarm in Apple Home
+# Never give up, however often it fails
+StartLimitIntervalSec=0
+# Started and stopped together with the others
+PartOf=fire-hazard.target
+
+[Service]
+WorkingDirectory=@FOLDER@
+ExecStart="@FOLDER@/.venv/bin/python" -m fire_hazard_cnn.homekit
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=fire-hazard.target

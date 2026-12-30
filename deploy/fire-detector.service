@@ -3,6 +3,8 @@
 Description=Fire detector: watches the camera
 # Never give up, however often it fails
 StartLimitIntervalSec=0
+# Started and stopped together with the others
+PartOf=fire-hazard.target
 
 [Service]
 WorkingDirectory=@FOLDER@
@@ -12,4 +14,4 @@ RestartSec=5
 TimeoutStopSec=10
 
 [Install]
-WantedBy=default.target
+WantedBy=fire-hazard.target

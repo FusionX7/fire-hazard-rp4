@@ -207,7 +207,10 @@ def main() -> None:
     if args.fake:
         shared, data_dir, port, label = SharedFiles(FAKE_DATA_DIR, FAKE_LIVE_DIR), FAKE_DATA_DIR, FAKE_PORT, "TEST "
 
-    driver = make_driver(data_dir, port)
+    try:
+        driver = make_driver(data_dir, port)
+    except OSError as e:  # such as at boot, before the Wi-Fi is up. The service then tries again
+        raise SystemExit(f"Can't start HomeKit: {e}. Is there a network?") from None
     driver.add_accessory(make_bridge(driver, shared, label, siren=args.fake or pins.siren is not None,
                                      water=args.fake or pins.water is not None))
     signal.signal(signal.SIGTERM, lambda *_: driver.stop())  # Ctrl-C is handled by start()

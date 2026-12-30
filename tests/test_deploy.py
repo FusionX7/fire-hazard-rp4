@@ -13,7 +13,7 @@ import pytest
 from fire_hazard_cnn import check_setup
 from fire_hazard_cnn.alarm import Detection
 from fire_hazard_cnn.contract import DetectorState, SharedFiles
-from fire_hazard_cnn.settings import PROJECT_DIR, Pin, Pins
+from fire_hazard_cnn.settings import PROJECT_DIR, Pin, Pins, SettingsError
 
 PICTURE = np.zeros((720, 1280, 3), np.uint8)
 
@@ -80,8 +80,8 @@ def test_missing_picture_is_explained(working, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("pin, installed, words", [
-    (None, False, "siren only pretends, water only pretends"),
-    (Pin(17, True), True, "siren on GPIO 17, water only pretends"),
+    (None, False, "siren has no pin, so it stays off, water has no pin, so it stays off"),
+    (Pin(17, True), True, "siren on GPIO 17, water has no pin, so it stays off"),
     (Pin(17, True), False, None),
 ])
 def test_pins_need_the_gpio_software(monkeypatch, pin, installed, words):
@@ -92,6 +92,26 @@ def test_pins_need_the_gpio_software(monkeypatch, pin, installed, words):
     else:
         with pytest.raises(check_setup.CheckFailed, match="apt install"):
             check_setup.check_pins()
+
+
+@pytest.mark.parametrize("siren, water, words", [
+    (None, None, ""), (Pin(17, True), None, "siren"), (None, Pin(27, True), "water"),
+    (Pin(17, True), Pin(27, True), "siren water")])
+def test_names_the_devices_that_have_a_pin(working, monkeypatch, capsys, siren, water, words):
+    monkeypatch.setattr(check_setup, "load_pins", lambda: Pins(siren=siren, water=water))
+    sys.argv = ["check_setup", "--devices"]
+    check_setup.main()
+    assert capsys.readouterr().out == f"{words}\n"
+
+
+def test_mistake_in_the_pins_is_explained(working, monkeypatch):
+    def broken():
+        raise SettingsError(".env: SIREN_GPIO_PIN must be a number")
+
+    monkeypatch.setattr(check_setup, "load_pins", broken)
+    sys.argv = ["check_setup", "--devices"]
+    with pytest.raises(SystemExit, match="must be a number"):
+        check_setup.main()
 
 
 class Running:
@@ -220,11 +240,15 @@ case "$*" in *is-enabled*) [ ! -e switched-off ] ;; *is-active*) [ ! -e keeps-st
         path.chmod(0o755)
     venv_python = project / ".venv/bin/python"
     venv_python.parent.mkdir(parents=True)
-    venv_python.write_text(f"#!/bin/bash\necho check $3 >> '{log}'\n[ ! -e fail-check ]\n")
+    venv_python.write_text(f"#!/bin/bash\necho check $3 >> '{log}'\n"
+                           "if [ \"$3\" = --devices ]; then cat devices; exit; fi\n[ ! -e fail-check ]\n")
     venv_python.chmod(0o755)
     (project / ".venv/pyvenv.cfg").write_text("include-system-site-packages = true\n")
 
-    def install(*markers):
+    def install(*markers, devices=""):
+        (project / "devices").unlink(missing_ok=True)
+        if devices is not None:  # None means a mistake in .env
+            (project / "devices").write_text(devices)
         for marker in ("fail-sync", "fail-check", "switched-off", "keeps-stopping"):
             (project / marker).unlink(missing_ok=True)
         for marker in markers:
@@ -239,25 +263,54 @@ case "$*" in *is-enabled*) [ ! -e switched-off ] ;; *is-active*) [ ! -e keeps-st
     return SimpleNamespace(install=install, project=project, units=tmp_path / ".config/systemd/user", bin=tmp_path / "bin")
 
 
-BOTH = "fire-detector fire-notifier"
+GROUP = "fire-hazard.target"
+ALWAYS = "fire-detector fire-notifier fire-homekit"
 
 
-def test_first_install_switches_the_services_on(pi):
+def test_first_install_switches_the_programs_on(pi):
     done, log = pi.install()
     assert done.returncode == 0, done.stderr
-    assert log == ["uv sync", "loginctl enable-linger", "systemctl daemon-reload", f"systemctl enable {BOTH}",
-                   f"systemctl stop {BOTH}", "check", f"systemctl is-enabled {BOTH}", f"systemctl start {BOTH}",
-                   "check --running", "systemctl is-active fire-detector", "systemctl is-active fire-notifier"]
-    for name in BOTH.split():
+    assert log == ["uv sync", "check --devices", "loginctl enable-linger", "systemctl daemon-reload",
+                   f"systemctl reenable {ALWAYS}", f"systemctl enable {GROUP}", f"systemctl stop {GROUP} {ALWAYS}",
+                   "check", f"systemctl is-enabled {GROUP}", f"systemctl start {GROUP}", "check --running",
+                   *(f"systemctl is-active {name}" for name in ALWAYS.split())]
+    assert (pi.units / GROUP).read_text() == (PROJECT_DIR / "deploy" / GROUP).read_text()
+
+
+def test_every_program_has_a_service_in_the_group(pi):
+    done, log = pi.install(devices="siren water")
+    names = f"{ALWAYS} fire-siren fire-water".split()
+    assert f"systemctl reenable {' '.join(names)}" in log
+    assert "fire-water is running" in done.stdout
+    assert sorted(p.stem for p in (PROJECT_DIR / "deploy").glob("*.service")) == sorted(names)
+    for name in names:
         unit = (pi.units / f"{name}.service").read_text()
         assert f'ExecStart="{pi.project}/.venv/bin/python" -m fire_hazard_cnn.{name.removeprefix("fire-")}\n' in unit
-        assert "Restart=always" in unit
+        for line in ("Restart=always", "StartLimitIntervalSec=0", f"PartOf={GROUP}", f"WantedBy={GROUP}"):
+            assert line in unit.splitlines()
         assert "@" not in unit
 
 
-def test_services_you_switched_off_stay_off(pi):
+def test_device_that_loses_its_pin_is_switched_off(pi):
+    pi.install(devices="siren water")
+    _, log = pi.install(devices="siren")
+    assert "systemctl disable fire-water" in " ".join(" ".join(log).replace("--now", "").split())
+    assert not (pi.units / "fire-water.service").exists()
+    assert (pi.units / "fire-siren.service").exists()
+    assert f"systemctl reenable {ALWAYS} fire-siren" in log
+
+
+def test_mistake_in_the_pins_leaves_the_running_alarm_alone(pi):
+    pi.install(devices="siren water")
+    done, log = pi.install(devices=None)
+    assert done.returncode == 1
+    assert log == ["uv sync", "check --devices"]
+    assert (pi.units / "fire-water.service").exists()
+
+
+def test_programs_you_switched_off_stay_off(pi):
     pi.install()
-    done, log = pi.install("switched-off")
+    done, log = pi.install("switched-off", devices="siren")  # also when one is added
     assert done.returncode == 0
     assert not [line for line in log if " enable " in line or " start " in line]
     assert "stay off" in done.stdout
@@ -266,7 +319,7 @@ def test_services_you_switched_off_stay_off(pi):
 def test_a_failed_check_still_starts_the_alarm(pi):
     done, log = pi.install("fail-check")
     assert done.returncode == 1
-    assert f"systemctl start {BOTH}" in log
+    assert f"systemctl start {GROUP}" in log
 
 
 def test_a_program_that_keeps_stopping_is_not_ok(pi):

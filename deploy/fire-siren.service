@@ -1,0 +1,19 @@
+# Runs the siren program on the Pi. deploy/install.sh fills in the folder, and
+# installs this only when .env has a pin for the siren.
+[Unit]
+Description=Fire siren: sounds during an alarm
+# Never give up, however often it fails
+StartLimitIntervalSec=0
+# Started and stopped together with the others
+PartOf=fire-hazard.target
+
+[Service]
+WorkingDirectory=@FOLDER@
+ExecStart="@FOLDER@/.venv/bin/python" -m fire_hazard_cnn.siren
+Restart=always
+# It refuses to start within 3 seconds of the last one, so try again soon
+RestartSec=1
+TimeoutStopSec=3
+
+[Install]
+WantedBy=fire-hazard.target

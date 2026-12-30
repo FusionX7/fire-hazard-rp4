@@ -2,6 +2,7 @@
 
     .venv/bin/python -m fire_hazard_cnn.check_setup            # every part. Stop the detector first
     .venv/bin/python -m fire_hazard_cnn.check_setup --running  # is the detector watching?
+    .venv/bin/python -m fire_hazard_cnn.check_setup --devices  # which devices have a pin in .env?
 
 It takes one picture with the camera and asks Telegram for the bot's name, but
 sends no messages and raises no alarm.
@@ -19,8 +20,9 @@ from contextlib import closing
 
 import cv2
 
+from fire_hazard_cnn.contract import DEVICES
 from fire_hazard_cnn.detector import Model, cpu_temperature
-from fire_hazard_cnn.settings import PROJECT_DIR, load_pins, load_secrets, load_settings
+from fire_hazard_cnn.settings import PROJECT_DIR, SettingsError, load_pins, load_secrets, load_settings
 from fire_hazard_cnn.telegram import Telegram
 from fire_hazard_cnn.video import iter_live
 
@@ -50,7 +52,7 @@ def check_pins() -> str:
     pins = load_pins()
     if (pins.siren or pins.water) and importlib.util.find_spec("gpiozero") is None:
         raise CheckFailed("the GPIO software is missing. Run: sudo apt install -y python3-gpiozero python3-lgpio")
-    return ", ".join(f"{name} on GPIO {pin.number}" if pin else f"{name} only pretends"
+    return ", ".join(f"{name} on GPIO {pin.number}" if pin else f"{name} has no pin, so it stays off"
                      for name, pin in (("siren", pins.siren), ("water", pins.water)))
 
 
@@ -124,7 +126,16 @@ def check_running() -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Check that everything works on this computer.")
     parser.add_argument("--running", action="store_true", help="only check that the detector is watching")
-    if parser.parse_args().running:
+    parser.add_argument("--devices", action="store_true", help="only say which devices have a pin in .env")
+    args = parser.parse_args()
+    if args.devices:
+        try:
+            pins = load_pins()
+        except SettingsError as e:
+            raise SystemExit(str(e)) from None
+        print(" ".join(device for device in DEVICES if getattr(pins, device)))
+        return
+    if args.running:
         try:
             print(f"\nOK      running: {check_running()}")
         except CheckFailed as e:

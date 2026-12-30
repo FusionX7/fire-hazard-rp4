@@ -1,0 +1,6 @@
+# All programs as one group, so that one command starts or stops everything.
+[Unit]
+Description=Fire hazard: all programs together
+
+[Install]
+WantedBy=default.target

@@ -387,6 +387,17 @@ h.main()
 """
 
 
+def test_without_a_network_it_says_so_and_stops(monkeypatch, tmp_path):
+    def unreachable():
+        raise OSError(101, "Network is unreachable")
+
+    monkeypatch.setattr("pyhap.util.get_local_address", unreachable)
+    monkeypatch.setattr(homekit, "FAKE_DATA_DIR", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["homekit", "--fake"])
+    with pytest.raises(SystemExit, match="Network is unreachable. Is there a network"):
+        homekit.main()
+
+
 def test_the_program_keeps_its_identity_and_follows_the_detector(tmp_path):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
